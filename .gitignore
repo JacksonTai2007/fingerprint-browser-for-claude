@@ -1,0 +1,14 @@
+/profiles/
+/chromium/
+/chromium-*/
+/artifacts/
+/output/
+/tmp/
+__pycache__/
+*.pyc
+*.log
+*.har
+.env
+.env.*
+*.lnk
+_metadata/
