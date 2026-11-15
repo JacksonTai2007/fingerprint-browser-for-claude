@@ -34,10 +34,14 @@ $Root        = $PSScriptRoot
 $Chrome      = Join-Path $Root 'chromium\chrome.exe'
 $ProfilesDir = Join-Path $Root 'profiles'
 $PrivacyExtension = Join-Path $Root 'extensions\claude-privacy'
+$CanvasChrome = Join-Path $Root 'chromium-canvas-fixed-150\chrome.exe'
 
-# 当前 150 内核的 Canvas 伪装有测量异常，保留已验证的禁用状态。
-# 不能把不崩溃当成正确渲染；升级并验证内核后再重新启用。
+# 只有安装了独立修复内核才启用 Canvas；原版 150 仍保持禁用。
 $DisableSpoofing = 'canvas'
+if (Test-Path -LiteralPath $CanvasChrome) {
+    $Chrome = $CanvasChrome
+    $DisableSpoofing = ''
+}
 
 if (-not (Test-Path -LiteralPath $Chrome)) { throw "找不到 $Chrome" }
 foreach ($file in @('manifest.json', 'rules.json')) {
@@ -174,7 +178,7 @@ if (-not $cfg.timezone -or $cfg.timezone -notmatch '^[A-Za-z0-9_+/-]+$' -or
 # ---------- 组装启动参数 ----------
 $data = Join-Path $dir 'data'
 $running = Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object {
-    $_.ExecutablePath -eq $Chrome -and $_.CommandLine -match [regex]::Escape($data)
+    $_.CommandLine -match [regex]::Escape($data)
 }
 if ($running) { throw "请先关闭环境「$Name」的浏览器窗口，再重新启动以应用隐私设置。" }
 Protect-Profile $data
@@ -203,6 +207,9 @@ if ($cfg.lang) {
 $a += "--load-extension=`"$PrivacyExtension`""
 if ($Url) { $a += $Url }
 
+if ($DisableSpoofing) {
+    Write-Warning '尚未安装 Canvas 修复内核：保留原版内核并禁用 Canvas 伪装。请按 README 的 Canvas 修复步骤安装。'
+}
 Start-Process -FilePath $Chrome -ArgumentList $a -WorkingDirectory (Split-Path $Chrome)
 
 $state = if ($isNew) { '新建并启动' } else { '启动' }

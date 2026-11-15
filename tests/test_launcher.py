@@ -33,7 +33,10 @@ function Get-CimInstance {
 }
 function Start-Process {
     param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory)
-    if ($FilePath -ne (Join-Path $env:TEST_ROOT 'chromium\chrome.exe')) { throw 'Unexpected executable' }
+    $expected = if (Test-Path -LiteralPath (Join-Path $env:TEST_ROOT 'chromium-canvas-fixed-150\chrome.exe')) {
+        Join-Path $env:TEST_ROOT 'chromium-canvas-fixed-150\chrome.exe'
+    } else { Join-Path $env:TEST_ROOT 'chromium\chrome.exe' }
+    if ($FilePath -ne $expected) { throw 'Unexpected executable' }
     if (Test-Path -LiteralPath $env:TEST_RESULT) { throw 'Duplicate launch' }
     [IO.File]::WriteAllText($env:TEST_RESULT, (@{
         Arguments = $ArgumentList; FilePath = $FilePath; AnswersUsed = $global:answerIndex
@@ -115,6 +118,8 @@ def main():
             assert not any(a.startswith(('--proxy-', '--no-proxy-', '--host-resolver-',
                                          '--host-rules', '--test-type', '--disable-infobars')) for a in args)
             assert '--disable-quic' in args
+            repaired = (root / 'chromium-canvas-fixed-150/chrome.exe').exists()
+            assert ('--disable-spoofing=canvas' in args) != repaired
             prefs = json.loads((root / 'profiles' / selected / 'data/Default/Preferences').read_text('utf-8'))
             assert prefs['profile']['default_content_setting_values']['geolocation'] == 2
             assert prefs['profile']['content_settings']['exceptions']['geolocation'] == {}
@@ -131,6 +136,11 @@ def main():
         run(['N', 'Account C', '', ''], 'Account C')
         assert 'proxy' not in json.loads((root / 'profiles/Account C/fingerprint.json').read_text('utf-8'))
         print('PASS: existing/new menu flow, stable identity, shared rules, no forced proxy/DNS or warning suppression')
+        (root / 'chromium-canvas-fixed-150').mkdir()
+        (root / 'chromium-canvas-fixed-150/chrome.exe').write_bytes(b'fixed engine fixture')
+        run(['1'], 'Account A')
+        run(['2'], 'Account B')
+        print('PASS: existing environments select repaired engine with Canvas enabled')
         before = (root / 'profiles/Account A/data/Default/Preferences').read_bytes()
         run([], 'Account A', name='Account A', running=True, success=False)
         assert (root / 'profiles/Account A/data/Default/Preferences').read_bytes() == before
@@ -139,7 +149,7 @@ def main():
         manifest.unlink()
         run([], 'Account A', name='Account A', success=False)
         manifest.write_bytes(content)
-        print('PASS: running profile and missing protection refuse launch without changing live preferences')
+        print('PASS: original-engine running profile and missing protection refuse launch without changing live preferences')
 
         # The actual installer, with no desktop shortcut or application operations.
         profile_files = {p: p.read_bytes() for p in (root / 'profiles').rglob('*') if p.is_file()}
