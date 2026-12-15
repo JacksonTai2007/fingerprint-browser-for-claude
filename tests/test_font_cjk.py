@@ -31,6 +31,7 @@ CJK_FONTS = [
     'Hiragino Sans GB', '冬青黑体简体中文',
     'Heiti SC', 'Heiti TC', 'STHeiti', 'STSong', 'STKaiti', 'STFangsong', 'STXihei',
     'Songti SC', 'Songti TC', 'Kaiti SC', 'Kaiti TC', 'Yuanti SC', 'Yuanti TC',
+    'LiHei Pro', 'LiSong Pro', 'Adobe Song Std', 'Adobe Ming Std',
     'Noto Sans SC', 'Noto Sans TC', 'Noto Sans HK', 'Noto Sans CJK SC', 'Noto Sans CJK TC',
     'Source Han Sans SC', 'Source Han Sans TC', 'WenQuanYi Micro Hei',
 ]

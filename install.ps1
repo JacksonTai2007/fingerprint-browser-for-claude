@@ -1,6 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'FingerprintBrowserForClaude'),
+    [string]$ShortcutPath = '',
     [switch]$NoShortcut
 )
 
@@ -26,19 +27,73 @@ foreach ($file in $files) {
 }
 
 if (-not $NoShortcut) {
-    $shortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) '指纹浏览器.lnk'
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcut = $shell.CreateShortcut($shortcutPath)
+    if (-not ('FingerprintBrowser.ShellLinkHelper' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+
+namespace FingerprintBrowser {
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    internal class ShellLink {}
+
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
+    internal interface IShellLinkW {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cchMaxPath, IntPtr pfd, int fFlags);
+        void GetIDList(out IntPtr ppidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszName, int cchMaxName);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszDir, int cchMaxPath);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string pszDir);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszArgs, int cchMaxPath);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string pszArgs);
+        void GetHotkey(out short pwHotkey);
+        void SetHotkey(short wHotkey);
+        void GetShowCmd(out int piShowCmd);
+        void SetShowCmd(int iShowCmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string pszPathRel, int dwReserved);
+        void Resolve(IntPtr hwnd, int fFlags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string pszFile);
+    }
+
+    public static class ShellLinkHelper {
+        public static void EnsureShortcut(string lnkPath, string targetPath, string arguments, string workingDir, string description, string iconPath, int iconIndex) {
+            var link = (IShellLinkW)new ShellLink();
+            if (File.Exists(lnkPath)) {
+                try {
+                    ((IPersistFile)link).Load(lnkPath, 0);
+                    var existingTarget = new StringBuilder(1024);
+                    var existingArgs = new StringBuilder(2048);
+                    link.GetPath(existingTarget, existingTarget.Capacity, IntPtr.Zero, 0);
+                    link.GetArguments(existingArgs, existingArgs.Capacity);
+                    if (string.Equals(existingTarget.ToString(), targetPath, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(existingArgs.ToString(), arguments, StringComparison.Ordinal)) {
+                        return;
+                    }
+                } catch {}
+                link = (IShellLinkW)new ShellLink();
+            }
+            link.SetPath(targetPath);
+            link.SetArguments(arguments);
+            link.SetWorkingDirectory(workingDir);
+            link.SetDescription(description);
+            link.SetIconLocation(iconPath, iconIndex);
+            ((IPersistFile)link).Save(lnkPath, false);
+        }
+    }
+}
+'@
+    }
+    $lnkTarget = if ($ShortcutPath) { $ShortcutPath } else { Join-Path ([Environment]::GetFolderPath('Desktop')) '指纹浏览器.lnk' }
     $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $target 'fp.ps1') + '"'
-    if ($shortcut.TargetPath -ne $exe -or $shortcut.Arguments -ne $arguments) {
-        $shortcut.TargetPath = $exe
-        $shortcut.Arguments = $arguments
-        $shortcut.WorkingDirectory = $target
-        $shortcut.Description = '指纹浏览器 for Claude'
-        $shortcut.IconLocation = (Join-Path $target 'chromium\chrome.exe') + ',0'
-        $shortcut.Save()
-    }
+    $iconPath = Join-Path $target 'chromium\chrome.exe'
+    [FingerprintBrowser.ShellLinkHelper]::EnsureShortcut($lnkTarget, $exe, $arguments, $target, '指纹浏览器 for Claude', $iconPath, 0)
 }
 
 Write-Host "已安装：$target。已有环境未改动；网络跟随系统代理 / TUN。"

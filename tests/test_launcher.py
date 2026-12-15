@@ -126,6 +126,8 @@ def main():
             prefs = json.loads((root / 'profiles' / selected / 'data/Default/Preferences').read_text('utf-8'))
             assert prefs['profile']['default_content_setting_values']['geolocation'] == 2
             assert prefs['profile']['content_settings']['exceptions']['geolocation'] == {}
+            assert prefs['profile']['default_content_setting_values']['local_fonts'] == 2
+            assert prefs['profile']['content_settings']['exceptions']['local_fonts'] == {}
             assert prefs['webrtc']['ip_handling_policy'] == 'disable_non_proxied_udp'
             assert prefs['net']['network_prediction_options'] == 2
             for file, before in original.items():
@@ -138,7 +140,10 @@ def main():
         run(['2'], 'Account B')
         run(['N', 'Account C', '', ''], 'Account C')
         assert 'proxy' not in json.loads((root / 'profiles/Account C/fingerprint.json').read_text('utf-8'))
-        print('PASS: existing/new menu flow, stable identity, shared rules, no forced proxy/DNS or warning suppression')
+        run(['N', 'Account D', '2', 'zh-CN'], 'Account D')
+        cfg_d = json.loads((root / 'profiles/Account D/fingerprint.json').read_text('utf-8'))
+        assert cfg_d['timezone'] == 'America/Los_Angeles' and cfg_d['lang'] == 'zh-CN', cfg_d
+        print('PASS: existing/new menu flow, timezone presets, user-chosen lang, stable identity, shared rules, no forced proxy/DNS or warning suppression')
         (root / 'chromium-canvas-fixed-150').mkdir()
         (root / 'chromium-canvas-fixed-150/chrome.exe').write_bytes(b'fixed engine fixture')
         run(['1'], 'Account A')
@@ -158,18 +163,33 @@ def main():
         manifest.write_bytes(content)
         print('PASS: original-engine running profile and missing protection refuse launch without changing live preferences')
 
-        # The actual installer, with no desktop shortcut or application operations.
+        # Test interactive [E] edit flow on Account C (without touching Account A/B)
+        edit_answers = root / 'edit_answers.json'
+        edit_answers.write_text(json.dumps(['E', '3', '3', 'zh-CN', '']), encoding='utf-8')
+        edit_result = root / 'edit_result.json'
+        edit_env = os.environ | {'TEST_ROOT': str(root), 'TEST_RESULT': str(edit_result),
+                                 'TEST_ANSWERS': str(edit_answers), 'TEST_NAME': '', 'TEST_RUNNING': '0'}
+        res_edit = powershell(wrapper, env=edit_env)
+        assert res_edit.returncode == 0 and not edit_result.exists(), (res_edit.stdout, res_edit.stderr)
+        cfg_c = json.loads((root / 'profiles/Account C/fingerprint.json').read_text('utf-8'))
+        assert cfg_c['timezone'] == 'Asia/Tokyo' and cfg_c['lang'] == 'zh-CN', cfg_c
+        print('PASS: interactive [E] edit updates timezone and language cleanly without launching')
+
+        # The actual installer, testing both -NoShortcut and Unicode shortcut path (without touching real Desktop).
         profile_files = {p: p.read_bytes() for p in (root / 'profiles').rglob('*') if p.is_file()}
         engine = (root / 'chromium/chrome.exe').read_bytes()
-        for _ in range(2):
-            result = powershell(SOURCE / 'install.ps1', '-InstallDir', str(root), '-NoShortcut')
+        tmp_lnk = root / '指纹浏览器.lnk'
+        for idx in range(2):
+            extra_args = ['-ShortcutPath', str(tmp_lnk)] if idx == 0 else ['-NoShortcut']
+            result = powershell(SOURCE / 'install.ps1', '-InstallDir', str(root), *extra_args)
             assert result.returncode == 0, (result.stdout, result.stderr)
             for file, data in profile_files.items():
                 assert file.read_bytes() == data, f'Installer changed {file.name}'
             assert (root / 'chromium/chrome.exe').read_bytes() == engine
             for file in ['fp.ps1', 'extensions/claude-privacy/manifest.json', 'extensions/claude-privacy/rules.json']:
                 assert (root / file).read_bytes() == (SOURCE / file).read_bytes()
-        print('PASS: install and reinstall preserve all profile files and browser binary')
+        assert tmp_lnk.is_file() and tmp_lnk.stat().st_size > 0, 'Unicode shortcut was not created'
+        print('PASS: install, reinstall, and Unicode shortcut creation preserve all profile files and browser binary')
     print('All launcher/installer checks passed. No real browser or user profile was used.')
 
 

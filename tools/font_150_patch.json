@@ -40,10 +40,10 @@
     "heiti",
     "songti",
     "yuanti",
-    "hiragino sans gb",
+    "sans gb",
     "stsong",
     "stxihei",
-    "stzhongsong",
+    "zhongsong",
     "stliti",
     "sthupo",
     "stcaiyun",
@@ -81,6 +81,10 @@
     "sarasa",
     "misans",
     "puhuiti",
-    "harmonyos"
+    "harmonyos",
+    "lihei",
+    "lisong",
+    "adobe song",
+    "adobe ming"
   ]
 }

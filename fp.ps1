@@ -39,13 +39,16 @@ $FullFixedChrome = Join-Path $Root 'chromium-canvas-font-fixed-150\chrome.exe'
 
 # 只有安装了独立修复内核才启用 Canvas；原版 150 仍保持禁用。
 $DisableSpoofing = 'canvas'
+$EngineLabel = '原版内核（Canvas 已禁用）'
 if (Test-Path -LiteralPath $FullFixedChrome) {
     $Chrome = $FullFixedChrome
     $DisableSpoofing = ''
+    $EngineLabel = '150 修复内核（Canvas + CJK 字体隐藏）'
 }
 elseif (Test-Path -LiteralPath $CanvasChrome) {
     $Chrome = $CanvasChrome
     $DisableSpoofing = ''
+    $EngineLabel = '150 修复内核（Canvas）'
 }
 
 if (-not (Test-Path -LiteralPath $Chrome)) { throw "找不到 $Chrome" }
@@ -95,24 +98,103 @@ function Protect-Profile([string]$data) {
 
     Set-Preference $prefs 'profile.default_content_setting_values.geolocation' 2
     Set-Preference $prefs 'profile.content_settings.exceptions.geolocation' ([pscustomobject]@{})
+    Set-Preference $prefs 'profile.default_content_setting_values.local_fonts' 2
+    Set-Preference $prefs 'profile.content_settings.exceptions.local_fonts' ([pscustomobject]@{})
     Set-Preference $prefs 'webrtc.ip_handling_policy' 'disable_non_proxied_udp'
     Set-Preference $prefs 'webrtc.ip_handling_url' @()
     Set-Preference $prefs 'net.network_prediction_options' 2
     [IO.File]::WriteAllText($file, ($prefs | ConvertTo-Json -Depth 100), (New-Object Text.UTF8Encoding $false))
 }
 
+function Get-NetworkProxySummary {
+    $hasSysProxy = $false
+    $proxyServer = ''
+    $hasPac = $false
+    $tuns = @()
+    try {
+        $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Internet Settings')
+        if ($regKey) {
+            try {
+                $pe = $regKey.GetValue('ProxyEnable', 0)
+                $ps = [string]$regKey.GetValue('ProxyServer', '')
+                $pac = [string]$regKey.GetValue('AutoConfigURL', '')
+                if ($pe -eq 1 -and -not [string]::IsNullOrWhiteSpace($ps)) {
+                    $hasSysProxy = $true
+                    $proxyServer = $ps
+                }
+                if (-not [string]::IsNullOrWhiteSpace($pac)) {
+                    $hasPac = $true
+                }
+            } finally { $regKey.Close() }
+        }
+    } catch {}
+    try {
+        $pattern = 'wintun|clash|mihomo|sing-box|singbox|flclash|v2ray|nekoray|wireguard|tailscale|zerotier|tap-windows|openvpn|mullvad|proton|warp|cloudflare|\btun\b|\btun\d'
+        foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ($nic.OperationalStatus -eq [System.Net.NetworkInformation.OperationalStatus]::Up) {
+                $label = "$($nic.Name) $($nic.Description)"
+                if ($label -match $pattern) {
+                    $tuns += $nic.Name
+                }
+            }
+        }
+    } catch {}
+    return [pscustomobject]@{
+        SystemProxy   = $hasSysProxy
+        ProxyServer   = $proxyServer
+        Pac           = $hasPac
+        TunAdapters   = $tuns
+        HasProxyOrTun = ($hasSysProxy -or $hasPac -or $tuns.Count -gt 0)
+    }
+}
+
+function Get-ConsistencyWarnings($cfg, $net) {
+    $warnings = @()
+    if ($cfg.platform -and $cfg.platform -ne 'windows') {
+        $warnings += "当前在 Windows 上伪装 platform=$($cfg.platform)，底层 GPU/字体回退可能存在跨系统差异，建议优先使用 windows。"
+    }
+    if ($net -and -not $net.HasProxyOrTun) {
+        $warnings += '未检测到开启的 Windows 系统代理或常见 TUN 虚拟网卡，当前流量可能直连。'
+    }
+    return $warnings
+}
+
+$TimezonePresets = @{
+    '1' = 'America/New_York'
+    '2' = 'America/Los_Angeles'
+    '3' = 'Asia/Tokyo'
+    '4' = 'Europe/London'
+    '5' = 'Asia/Singapore'
+}
+
+$NetSummary = Get-NetworkProxySummary
+
 # ---------- 交互菜单（没有传 -Name 时） ----------
 if ($Interactive) {
     $list = @(Get-ChildItem $ProfilesDir -Directory |
         Where-Object { Test-Path (Join-Path $_.FullName 'fingerprint.json') } |
         Sort-Object Name)
+    $chromeProcs = @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'")
 
     Write-Host ''
     Write-Host '========== 指纹浏览器 for Claude ==========' -ForegroundColor Cyan
+    Write-Host "  内核：$EngineLabel" -ForegroundColor DarkGray
+    if ($NetSummary.TunAdapters.Count -gt 0) {
+        Write-Host ("  网络：跟随系统代理 / TUN（已检测到 TUN：{0}）" -f ($NetSummary.TunAdapters -join ', ')) -ForegroundColor DarkGray
+    } elseif ($NetSummary.SystemProxy) {
+        Write-Host ("  网络：跟随系统代理 / TUN（已检测到系统代理：{0}）" -f $NetSummary.ProxyServer) -ForegroundColor DarkGray
+    } elseif ($NetSummary.Pac) {
+        Write-Host '  网络：跟随系统代理 / TUN（已检测到 PAC 自动代理）' -ForegroundColor DarkGray
+    } else {
+        Write-Host '  网络：跟随系统代理 / TUN（⚠ 未检测到系统代理或常见 TUN，可能直连）' -ForegroundColor Yellow
+    }
+    Write-Host ''
     for ($i = 0; $i -lt $list.Count; $i++) {
         $c = Read-Config $list[$i].FullName
+        $pdata = Join-Path $list[$i].FullName 'data'
+        $isRun = $chromeProcs | Where-Object { $_.CommandLine -match [regex]::Escape($pdata) }
         $extra = @()
-        $extra += "网络：系统代理 / TUN"
+        if ($isRun)      { $extra += '● 运行中' }
         if ($c.timezone) { $extra += "时区 $($c.timezone)" }
         if ($c.lang)     { $extra += "语言 $($c.lang)" }
         $tail = if ($extra) { '  | ' + ($extra -join '  ') } else { '' }
@@ -120,15 +202,63 @@ if ($Interactive) {
     }
     if ($list.Count -eq 0) { Write-Host '  （还没有环境）' }
     Write-Host '  [N] 新建环境'
+    if ($list.Count -gt 0) { Write-Host '  [E] 修改已有环境' }
     Write-Host '  [O] 打开环境文件夹'
     Write-Host ''
 
-    $choice = ([string](Read-Host '输入编号启动，N 新建，直接回车退出')).Trim()
+    $choice = ([string](Read-Host '输入编号启动，N 新建，E 修改，直接回车退出')).Trim()
     if (-not $choice) { return }
     if ($choice -match '^[oO]$') { Invoke-Item $ProfilesDir; return }
 
     if ($choice -match '^\d+$' -and [int]$choice -ge 1 -and [int]$choice -le $list.Count) {
         $Name = $list[[int]$choice - 1].Name
+    }
+    elseif ($choice -match '^[eE]$' -and $list.Count -gt 0) {
+        $idxInput = ([string](Read-Host "输入要修改的环境编号 (1-$($list.Count))")).Trim()
+        if ($idxInput -notmatch '^\d+$' -or [int]$idxInput -lt 1 -or [int]$idxInput -gt $list.Count) {
+            Write-Host '编号无效。'
+            Start-Sleep -Seconds 2
+            return
+        }
+        $editDir = $list[[int]$idxInput - 1].FullName
+        $editName = $list[[int]$idxInput - 1].Name
+        $editData = Join-Path $editDir 'data'
+        if ($chromeProcs | Where-Object { $_.CommandLine -match [regex]::Escape($editData) }) {
+            throw "环境「$editName」正在运行，请先关闭该浏览器窗口再修改配置。"
+        }
+        $editCfg = Read-Config $editDir
+        Write-Host "修改环境「$editName」（直接回车保持当前值）：" -ForegroundColor Cyan
+        Write-Host '  常用时区预设：1=美东(America/New_York) 2=美西(America/Los_Angeles) 3=东京(Asia/Tokyo) 4=伦敦(Europe/London) 5=新加坡(Asia/Singapore)' -ForegroundColor DarkGray
+        $newTz = ([string](Read-Host "时区或预设编号 [$($editCfg.timezone)]")).Trim()
+        if ($TimezonePresets.ContainsKey($newTz)) { $newTz = $TimezonePresets[$newTz] }
+        $newLang = ([string](Read-Host "语言 [$($editCfg.lang)]（例如 zh-CN、en-US）")).Trim()
+        $newSeed = ([string](Read-Host "种子 [$($editCfg.seed)]（输入 R 随机重置，回车保留）")).Trim()
+        $changed = $false
+        if ($newTz -and $newTz -ne $editCfg.timezone) {
+            if ($newTz -notmatch '^[A-Za-z0-9_+/-]+$') { throw "时区格式无效：$newTz" }
+            $editCfg.timezone = $newTz
+            $changed = $true
+        }
+        if ($newLang -and $newLang -ne $editCfg.lang) {
+            if ($newLang -notmatch '^[A-Za-z0-9-]+$') { throw "语言格式无效：$newLang" }
+            $editCfg.lang = $newLang
+            $changed = $true
+        }
+        if ($newSeed -match '^[rR]$') {
+            $editCfg.seed = Get-Random -Minimum 1 -Maximum 2147483647
+            $changed = $true
+        } elseif ($newSeed -match '^\d+$' -and [long]$newSeed -gt 0) {
+            $editCfg.seed = [long]$newSeed
+            $changed = $true
+        }
+        if ($changed) {
+            Save-Config $editDir $editCfg
+            Write-Host "已更新环境「$editName」：时区 $($editCfg.timezone)，语言 $($editCfg.lang)，种子 $($editCfg.seed)" -ForegroundColor Green
+        } else {
+            Write-Host '未作任何修改。'
+        }
+        Read-Host '按回车关闭' | Out-Null
+        return
     }
     elseif ($choice -match '^[nN]$') {
         do { $Name = ([string](Read-Host '环境名称（例如 店铺A）')).Trim() } until (Test-ProfileName $Name)
@@ -136,9 +266,11 @@ if ($Interactive) {
             Write-Host "环境「$Name」已经存在，直接启动。"
         }
         else {
-            Write-Host '网络跟随现有系统代理 / TUN。时区和语言回车保持默认值。'
-            $Timezone = ([string](Read-Host '时区 [America/New_York]')).Trim()
-            $Lang     = ([string](Read-Host '语言 [en-US]')).Trim()
+            Write-Host '网络跟随现有系统代理 / TUN。时区可填预设编号或 IANA 名称，语言自由填写（如 zh-CN、en-US）：'
+            Write-Host '  1=美东(America/New_York)  2=美西(America/Los_Angeles)  3=东京(Asia/Tokyo)  4=伦敦(Europe/London)  5=新加坡(Asia/Singapore)' -ForegroundColor DarkGray
+            $tzInput = ([string](Read-Host '时区或预设编号 [America/New_York]')).Trim()
+            $Timezone = if ($TimezonePresets.ContainsKey($tzInput)) { $TimezonePresets[$tzInput] } else { $tzInput }
+            $Lang     = ([string](Read-Host '语言 [en-US]（例如 zh-CN、en-US）')).Trim()
         }
     }
     else {
@@ -213,7 +345,10 @@ $a += "--load-extension=`"$PrivacyExtension`""
 if ($Url) { $a += $Url }
 
 if ($DisableSpoofing) {
-    Write-Warning '尚未安装 Canvas 修复内核：保留原版内核并禁用 Canvas 伪装。请按 README 的 Canvas 修复步骤安装。'
+    Write-Warning '尚未安装 Canvas 修复内核：保留原版内核并禁用 Canvas 伪装。请按 README 的修复步骤安装。'
+}
+foreach ($warn in (Get-ConsistencyWarnings $cfg $NetSummary)) {
+    Write-Warning $warn
 }
 Start-Process -FilePath $Chrome -ArgumentList $a -WorkingDirectory (Split-Path $Chrome)
 
