@@ -81,6 +81,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D
 - 把主线程 Blob 的渐进编码切换到 Chromium 已有的异步编码线程路径，使 `getImageData`、PNG `toDataURL`、`toBlob`、`convertToBlob` 采用一致的像素处理。仍异步返回，不同步阻塞主线程编码。
 - 移除不安全的 WebGL `readPixels` 额外加噪调用，保留原生 GL 读回及校验。**这不是 WebGL 指纹伪装修复**；不把打包格式、行跨度或跳过行的缓冲区误当成紧凑 RGBA。
 - 半透明像素和非 RGBA/BGRA 8-bit 格式保留原值；不宣称所有像素格式、GPU 指纹或所有浏览器绘图 API 都已隐藏。
+- **简繁中文字体探测隐藏（`FontCache::GetFontPlatformData` 原生补丁）**：在 `--fingerprint` 启用且未设置 `--disable-spoofing=font` 时，按名称显式查找简繁中文字体（包括含 CJK 字符的中文别名如 `微软雅黑`、`微軟正黑體`、`苹方`、`宋体`、`黑体`、`標楷體`，以及 `Microsoft YaHei`、`Microsoft JhengHei`、`PingFang SC/TC/HK`、`SimSun`、`SimHei`、`FangSong`、`KaiTi`、`PMingLiU`、`MingLiU`、`DFKai-SB`、`Hiragino Sans GB`、`Heiti/Songti/Kaiti/Yuanti`、`Noto Sans/Serif SC/TC/HK/CJK`、`Source Han`、`WenQuanYi` 等）直接返回 `nullptr` 回退到通用字体族。同时覆盖主线程 Canvas `measureText`、`OffscreenCanvas`、`Web Worker`、DOM `offsetWidth` 及 `@font-face src: local(...)`，且保留系统字符回退渲染（页面中文正常显示）与常规西文字体。若仅需 Canvas 修复可加 `--no-cjk-font-filter`。
 
 依据包括本机 150 x64 反汇编与实际回归，以及上游 [文字测量问题 #96](https://github.com/adryfish/fingerprint-chromium/issues/96)、[子区域不一致 #98](https://github.com/adryfish/fingerprint-chromium/issues/98)、[WebGL 格式问题 #102](https://github.com/adryfish/fingerprint-chromium/issues/102)。版本和补丁前字节必须匹配；未知构建、已修改内核或带签名 DLL 会被拒绝，不关闭签名验证、沙箱或浏览器安全检查。
 
@@ -90,14 +91,15 @@ Python 3.10+。从仓库目录执行，路径换成自己的安装目录：
 
 ```powershell
 python -m pip install pefile keystone-engine websocket-client Pillow
-python .\tools\repair_canvas.py --source 'D:\fingerprint-chromium\chromium' --destination 'D:\fingerprint-chromium\chromium-canvas-fixed-150'
-python .\tests\test_canvas.py --original 'D:\fingerprint-chromium\chromium\chrome.exe' --candidate 'D:\fingerprint-chromium\chromium-canvas-fixed-150\chrome.exe'
+python .\tools\repair_canvas.py --source 'D:\fingerprint-chromium\chromium' --destination 'D:\fingerprint-chromium\chromium-canvas-font-fixed-150'
+python .\tests\test_canvas.py --original 'D:\fingerprint-chromium\chromium\chrome.exe' --candidate 'D:\fingerprint-chromium\chromium-canvas-font-fixed-150\chrome.exe'
+python .\tests\test_font_cjk.py --original 'D:\fingerprint-chromium\chromium\chrome.exe' --candidate 'D:\fingerprint-chromium\chromium-canvas-font-fixed-150\chrome.exe'
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D:\fingerprint-chromium'
 ```
 
 **回归通过后再安装启动器、使用新副本。** 构建器拒绝覆盖已有目标，不修改原内核或用户环境。原内核可保留用于对照。补丁不会自动重启运行中的环境；切换内核后仍使用原来的各个 `profiles/<名称>/data`，不要同时用两个内核打开同一环境。
 
-原生算法源码在 `tools/canvas_noise_x64.asm`；精确版本补丁在 `tools/canvas_150_patch.json`；`tools/repair_canvas.py` 组装算法并生成独立内核。没有把整个浏览器二进制放进 Git。其他指纹能力仍取决于上游，升级内核需重新定位与验证，不能把这些偏移用于其他版本。
+原生算法源码在 `tools/canvas_noise_x64.asm` 和 `tools/font_cjk_filter_x64.asm`；精确版本补丁在 `tools/canvas_150_patch.json` 和 `tools/font_150_patch.json`；`tools/repair_canvas.py` 组装算法并生成独立内核。没有把整个浏览器二进制放进 Git。其他指纹能力仍取决于上游，升级内核需重新定位与验证，不能把这些偏移用于其他版本。
 
 本仓库不分发浏览器二进制、Claude 脚本或用户环境。项目代码使用 MIT；上游 fingerprint-chromium 使用 [BSD-3-Clause](https://github.com/adryfish/fingerprint-chromium/blob/main/LICENSE)，Chromium 及其组件保留各自许可证。
 
@@ -112,5 +114,6 @@ python .\tests\test_extension.py --chrome 'D:\fingerprint-chromium\chromium\chro
 - 启动器/安装器测试：临时合成配置、模拟启动，检查旧/新环境的共享防护、无强制代理或 DNS 参数、原配置逐字节保留、运行中环境拒绝覆盖偏好，以及重复安装不修改内核或用户数据。
 - 扩展测试：临时空环境、真正的 headless Chromium DNR 引擎；CDP 生成离线页面和响应。无扩展与有扩展对照，检查 5 个采集请求、6 个非匹配请求、跨站发起范围、定位拒绝和既定时区。
 - Canvas 测试：真实原版/修复内核对照，含同种子重启、不同种子、DOM/Offscreen/Worker、一像素/奇数尺寸、PNG 各输出路径、局部读取、重复读取、12 个文字指标，以及 WebGL 行跨度/打包读回的边界哨兵。只使用合成图案和临时空环境。
+- 简繁中文字体隐藏测试（`tests/test_font_cjk.py`）：真实原版/修复内核对照，覆盖 `windows` / `macos` / `linux` 平台伪装下的 Canvas、OffscreenCanvas、Web Worker、DOM 宽度探测与 `@font-face local()`，同时检查西文字体保留、正常中文回退渲染与 `--disable-spoofing=font` 退出机制。
 - 测试不会使用真实账户，不向 Claude 发出业务请求，不显示浏览器窗口。测试进程的不可达回环代理只用于防止测试联网，不是产品代理设置。
 - 上述测试不等于登录聊天、真实出口一致或“无法追溯所在地”验证。不要把静态规则命中或进程成功退出当成这些结论。

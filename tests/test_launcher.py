@@ -33,7 +33,9 @@ function Get-CimInstance {
 }
 function Start-Process {
     param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory)
-    $expected = if (Test-Path -LiteralPath (Join-Path $env:TEST_ROOT 'chromium-canvas-fixed-150\chrome.exe')) {
+    $expected = if (Test-Path -LiteralPath (Join-Path $env:TEST_ROOT 'chromium-canvas-font-fixed-150\chrome.exe')) {
+        Join-Path $env:TEST_ROOT 'chromium-canvas-font-fixed-150\chrome.exe'
+    } elseif (Test-Path -LiteralPath (Join-Path $env:TEST_ROOT 'chromium-canvas-fixed-150\chrome.exe')) {
         Join-Path $env:TEST_ROOT 'chromium-canvas-fixed-150\chrome.exe'
     } else { Join-Path $env:TEST_ROOT 'chromium\chrome.exe' }
     if ($FilePath -ne $expected) { throw 'Unexpected executable' }
@@ -118,7 +120,8 @@ def main():
             assert not any(a.startswith(('--proxy-', '--no-proxy-', '--host-resolver-',
                                          '--host-rules', '--test-type', '--disable-infobars')) for a in args)
             assert '--disable-quic' in args
-            repaired = (root / 'chromium-canvas-fixed-150/chrome.exe').exists()
+            repaired = ((root / 'chromium-canvas-font-fixed-150/chrome.exe').exists() or
+                        (root / 'chromium-canvas-fixed-150/chrome.exe').exists())
             assert ('--disable-spoofing=canvas' in args) != repaired
             prefs = json.loads((root / 'profiles' / selected / 'data/Default/Preferences').read_text('utf-8'))
             assert prefs['profile']['default_content_setting_values']['geolocation'] == 2
@@ -140,7 +143,11 @@ def main():
         (root / 'chromium-canvas-fixed-150/chrome.exe').write_bytes(b'fixed engine fixture')
         run(['1'], 'Account A')
         run(['2'], 'Account B')
-        print('PASS: existing environments select repaired engine with Canvas enabled')
+        (root / 'chromium-canvas-font-fixed-150').mkdir()
+        (root / 'chromium-canvas-font-fixed-150/chrome.exe').write_bytes(b'canvas+font fixed engine fixture')
+        run(['1'], 'Account A')
+        run(['2'], 'Account B')
+        print('PASS: existing environments select repaired engine with Canvas + CJK font filter enabled')
         before = (root / 'profiles/Account A/data/Default/Preferences').read_bytes()
         run([], 'Account A', name='Account A', running=True, success=False)
         assert (root / 'profiles/Account A/data/Default/Preferences').read_bytes() == before

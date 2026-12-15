@@ -35,10 +35,15 @@ $Chrome      = Join-Path $Root 'chromium\chrome.exe'
 $ProfilesDir = Join-Path $Root 'profiles'
 $PrivacyExtension = Join-Path $Root 'extensions\claude-privacy'
 $CanvasChrome = Join-Path $Root 'chromium-canvas-fixed-150\chrome.exe'
+$FullFixedChrome = Join-Path $Root 'chromium-canvas-font-fixed-150\chrome.exe'
 
 # 只有安装了独立修复内核才启用 Canvas；原版 150 仍保持禁用。
 $DisableSpoofing = 'canvas'
-if (Test-Path -LiteralPath $CanvasChrome) {
+if (Test-Path -LiteralPath $FullFixedChrome) {
+    $Chrome = $FullFixedChrome
+    $DisableSpoofing = ''
+}
+elseif (Test-Path -LiteralPath $CanvasChrome) {
     $Chrome = $CanvasChrome
     $DisableSpoofing = ''
 }
