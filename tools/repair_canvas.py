@@ -21,9 +21,10 @@ Engines the launcher recognizes:
 
 Requires pefile and keystone-engine. Never changes the source engine or profiles.
 
-构建是原子的：先在 <目标>.partial-<pid> 里复制、写入并回读核对，全部通过后才改名成目标目录，
-最后写构建清单 fp-engine.json（schema、id = 目录名、recipe、sourceVersion、chromeDllSize、builtAt）。
-启动器选用补丁内核时核对清单的 id 和 chrome.dll 大小，对不上就拒绝启动；没有清单的旧构建照常启动（显示“未验证”）。
+构建是原子的：先在 <目标>.partial-<pid> 里复制原内核、写入补丁后的 chrome.dll 和构建清单 fp-engine.json
+（schema、id = 目录名、recipe、sourceVersion、chromeDllSize、builtAt）并回读核对，全部通过后才改名成目标目录，
+所以目标目录一出现就带着清单。以前被强行中断的构建留下的 <目标>.partial-* 只在开始构建时列出（可以删除），不自动删除。
+启动器选用补丁内核时核对清单的 id、配方和 chrome.dll 大小，对不上就拒绝启动；没有清单的旧构建照常启动（显示“未验证”）。
 """
 import hashlib
 import argparse
@@ -217,7 +218,8 @@ def recipe_name(cjk_font_filter, system_font_names, voice_filter, core_cjk_allow
 
 
 def _verify_build(source, partial, data, changes):
-    """回读核对：chrome.dll 与补丁后的内容逐字节相同（补丁处再单独核对一次），其余文件与原内核一一对应、大小相同。"""
+    """回读核对：chrome.dll 与补丁后的内容逐字节相同（补丁处再单独核对一次），其余文件与原内核一一对应、大小相同
+    （fp-engine.json 是这次构建写的，由 write_engine 单独核对）。"""
     with (partial / 'chrome.dll').open('rb') as stream:
         for offset, blob in changes:
             stream.seek(offset)
@@ -235,31 +237,46 @@ def _verify_build(source, partial, data, changes):
         if path.is_dir():
             if not copy.is_dir():
                 raise OSError(f'复制不完整，缺少目录：{copy}')
-        elif path != source / 'chrome.dll' and (not copy.is_file() or copy.stat().st_size != path.stat().st_size):
+        elif path not in (source / 'chrome.dll', source / 'fp-engine.json') and (
+                not copy.is_file() or copy.stat().st_size != path.stat().st_size):
             raise OSError(f'复制不完整：{copy}')
 
 
+def report_stale_partials(destination):
+    """列出同一目标以前被强行中断（断电、结束任务）的构建留下的 <目标>.partial-*：只提示可以删除，不自动删除
+    （进程号会被复用，没法可靠判断它是不是还在用）。"""
+    prefix = f'{destination.name}.partial-'
+    stale = sorted(p for p in destination.parent.iterdir() if p.is_dir() and p.name.startswith(prefix)) \
+        if destination.parent.is_dir() else []
+    for path in stale:
+        print(f'提示：{path} 是以前中断的构建留下的临时目录（可能有几百 MB），确认没有构建在运行后可以删除；不会自动删除。')
+    return stale
+
+
 def write_engine(source, destination, data, changes, recipe, version):
-    """先在 <目标>.partial-<pid> 里构建：复制原内核、写入补丁后的 chrome.dll、回读核对，全部通过后才改名成目标目录，
-    最后写构建清单 fp-engine.json。中途失败会删掉临时目录，目标目录不会出现；返回清单内容。"""
+    """先在 <目标>.partial-<pid> 里构建：复制原内核、写入补丁后的 chrome.dll 和构建清单 fp-engine.json、回读核对，
+    全部通过后才改名成目标目录（目标目录一出现就带着清单）。中途失败会删掉临时目录，目标目录不会出现；返回清单内容。"""
     source, destination = Path(source), Path(destination)
     partial = destination.with_name(f'{destination.name}.partial-{os.getpid()}')
     for path in (destination, partial):
         if path.exists():
             raise FileExistsError(f'已存在，不会覆盖：{path}')
+    report_stale_partials(destination)
     data = bytes(data)
+    manifest = {'schema': 1, 'id': destination.name, 'recipe': recipe, 'sourceVersion': version,
+                'chromeDllSize': len(data), 'builtAt': datetime.now().astimezone().isoformat(timespec='seconds')}
+    text = json.dumps(manifest, ensure_ascii=False, indent=2) + '\n'
     try:
         shutil.copytree(source, partial)
         (partial / 'chrome.dll').write_bytes(data)
+        (partial / 'fp-engine.json').write_text(text, encoding='utf-8', newline='\n')
         _verify_build(source, partial, data, changes)
+        if (partial / 'fp-engine.json').read_bytes() != text.encode('utf-8'):
+            raise OSError('fp-engine.json 回读的内容与写入的不一致')
         partial.rename(destination)
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise
-    manifest = {'schema': 1, 'id': destination.name, 'recipe': recipe, 'sourceVersion': version,
-                'chromeDllSize': len(data), 'builtAt': datetime.now().astimezone().isoformat(timespec='seconds')}
-    (destination / 'fp-engine.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
-                                                encoding='utf-8', newline='\n')
     return manifest
 
 
@@ -340,7 +357,7 @@ def build(source, destination, include_cjk_font_filter=True, include_system_font
         print(f'Check passed for {spec["version"]} ({", ".join(features)}); nothing was written.')
         return bytes(data)
     # Validate everything before creating output; the original engine is only read.
-    # 原子构建：临时目录里写完并回读核对后才改名成目标目录，再写 fp-engine.json。
+    # 原子构建：临时目录里写完 chrome.dll 和 fp-engine.json 并回读核对后才改名成目标目录。
     recipe = recipe_name(include_cjk_font_filter, include_system_font_names, include_voice_filter,
                          include_core_cjk_allowlist, include_core_font_exception)
     write_engine(source, destination, data, changes, recipe, actual)

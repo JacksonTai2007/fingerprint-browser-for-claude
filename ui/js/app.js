@@ -133,8 +133,8 @@
   /** 编辑页能不能打开：运行中可以（只能改分组和备注），正在打开或关闭时不行 */
   const editBlock = (p) => (state.closing.has(p.name) ? '正在关闭' : state.launching.has(p.name) ? '正在打开' : '');
   const someNames = (names, max = 6) => names.slice(0, max).map((n) => `「${n}」`).join('、') + (names.length > max ? ` 等 ${names.length} 个` : '');
-  /** 列表里文字参数统一两位小数，方便对齐（启动参数仍按 fp.ps1 的 Format-Number） */
-  const fix2 = (v) => { const n = Number(v); return Number.isFinite(n) ? n.toFixed(2) : '—'; };
+  /** 列表里文字参数统一两位小数，方便对齐；取值与启动参数相同（fp.ps1 Format-Number 的舍入），只补齐末尾的 0 */
+  const fix2 = (v) => FP.num2(v);
 
   function saveSettings(patch) {
     state.settings = { ...state.settings, ...patch };
@@ -208,13 +208,15 @@
     if (!state.overview) net = state.overviewError ? `${FP.sevIcon('warn')}无法读取网络状态` : '正在读取网络状态…';
     else if (warns.length) net = `${FP.sevIcon('warn')}网络：${warns.length} 项提醒`;
     else {
+      // 只列真正挡住直连的出口（FP.directRisk 为空时才走到这里）：没接管外网路由的 TUN、被 PAC 接管的系统代理不算
       const sp = n?.systemProxy || {}, tun = n?.tun || {};
-      const via = [sp.enabled && `系统代理 ${sp.server}`, !sp.enabled && sp.pac && 'PAC 自动代理', tun.detected && `TUN ${tun.adapter}`].filter(Boolean);
+      const cover = safe(() => FP.networkCover(n), { proxy: false, tun: false }, '检查网络');
+      const via = [cover.proxy && `系统代理 ${sp.server}`, cover.tun && `TUN ${tun.adapter}`].filter(Boolean);
       net = `<span class="dot dot--ok"></span>${esc(via.join(' · ') || '网络正常')}`;
     }
     const left = ready ? `<span>${c.all} 个环境</span>${sel ? `<span>已选 ${sel} 个</span>` : ''}<span>${c.running} 个运行中</span>`
       : `<span>${state.loadError ? '无法读取环境' : '正在读取环境…'}</span>`;
-    const tip = warns.length ? warns.map((w) => w.title || w.text).join('；') : '查看网络检查';
+    const tip = warns.length ? warns.map((w) => w.text || w.title).join('\n') : '查看网络检查';
     rerender($('#statusbar'), `<div class="sb-left">${left}</div>
       <div class="sb-right"><button class="sb-btn" data-action="nav" data-page="network" title="${esc(tip)}">${net}</button></div>`);
   }
@@ -266,10 +268,11 @@
   const groupLabel = (g) => (g === ALL_GROUPS ? '全部分组' : g === '' ? '未分组' : g);
 
   function matches(p, q) {
-    // 纯数字：名称照常按子串，种子至少 4 位才按子串（否则一个数字会命中几乎所有环境）
-    if (/^\d+$/.test(q)) return lower(p.name).includes(q) || (q.length >= 4 && String(p.seed ?? '').includes(q));
-    return [p.name, p.timezone, FP.city(p.timezone), p.lang, FP.langLabel(p.lang), groupOf(p), typeof p.note === 'string' ? p.note : '']
-      .some((v) => String(v ?? '').toLowerCase().includes(q));
+    // 名称、时区、语言、分组、备注都按子串（纯数字也一样，例如分组「2024」、备注里的账号）；
+    // 种子只在纯数字且至少 4 位时按子串（否则一个数字会命中几乎所有环境）
+    if ([p.name, p.timezone, FP.city(p.timezone), p.lang, FP.langLabel(p.lang), groupOf(p), typeof p.note === 'string' ? p.note : '']
+      .some((v) => String(v ?? '').toLowerCase().includes(q))) return true;
+    return /^\d{4,}$/.test(q) && String(p.seed ?? '').includes(q);
   }
 
   function filtered() {
@@ -533,8 +536,9 @@
         if (!p.timezone) return `<span class="cell-weak">— · ${esc(p.lang || '—')}</span>`;
         return `${esc(FP.city(p.timezone))} <span class="cell-weak">· ${esc(p.lang || '—')}</span>`;
       case 'hw':
-        // 内存多数环境都是本机档位，放在详细信息窗格里
-        return esc(e.hardwareConcurrency != null ? `${e.hardwareConcurrency} 线程` : e.platform === 'macos' ? '按机型' : '按种子');
+        // 内存多数环境都是本机档位，放在详细信息窗格里。没保存 CPU、所用内核又不是隐私内核时启动器不传，由内核决定（与编辑页一致）
+        return e.hardwareConcurrency != null ? esc(`${e.hardwareConcurrency} 线程`)
+          : e.platform === 'macos' ? '按机型' : '<span class="cell-weak" title="没有保存 CPU 线程数，所用内核不是隐私内核：启动器不传，由内核决定">由内核决定</span>';
       case 'render': {
         if (isNoise(p)) return '<span class="tag">噪声模式</span>';
         // 与 fp.ps1 Get-EffectiveTextParams 一致：保存过就传保存值；没保存的只有隐私内核才按种子派生
@@ -646,7 +650,7 @@
     const text = !natural ? '不传（噪声模式）' : t ? `contrast ${fix2(t.contrast)} · gamma ${fix2(t.gamma)}${storedText ? '' : '（按种子派生）'}`
       : '不传（所用内核不是隐私内核）';
     const cpu = e.platform === 'macos' ? '按 Apple 机型' : e.hardwareConcurrency != null
-      ? `${e.hardwareConcurrency} 线程${p.hardwareConcurrency != null ? '' : '（按种子派生）'}` : '由内核按种子给出';
+      ? `${e.hardwareConcurrency} 线程${p.hardwareConcurrency != null ? '' : '（按种子派生）'}` : '由内核决定';
     const mem = p.deviceMemory != null && e.memory != null ? `${num(e.memory)} GB（自定义）` : e.memory != null ? `${num(e.memory)} GB（本机档位）` : '内核默认';
     const fullVersion = e.fullVersion === 'engine' && e.brand === 'Chrome' ? `与内核一致 <span class="num">${esc(e.brandVersion || '（取不到内核版本）')}</span>`
       : e.fullVersion === 'engine' ? '按种子<span class="weak">（品牌不是 Chrome 时不固定）</span>' : '按种子';
@@ -756,13 +760,16 @@
   }
 
   // ---------- 局部刷新 ----------
-  /** 列表局部刷新：命令栏、筛选、表格、窗格、状态栏一起更新；保留滚动位置、焦点和打开着的菜单 */
-  function refreshList({ top = false, prune = false } = {}) {
+  /**
+   * 列表局部刷新：命令栏、筛选、表格、窗格、状态栏一起更新；保留滚动位置、焦点和打开着的菜单。
+   * 选择收窄到仍然显示的行（筛选、搜索变化，或运行状态变化让行离开当前筛选时都一样），批量命令不会作用到看不见的环境。
+   */
+  function refreshList({ top = false } = {}) {
     const wrap = $('#table-wrap');
     // 不在环境页（例如编辑页）时只更新导航和状态栏，绝不重画别的页面
     if (state.page !== 'profiles' || !wrap) { renderNav(); renderStatus(); return; }
     view.list = filtered();
-    if (prune) keepVisibleSelection();
+    keepVisibleSelection();
     const focus = focusInfo(document.activeElement);
     const scrollTop = top ? 0 : wrap.scrollTop;
     const sub = $('#list-sub');
@@ -828,8 +835,9 @@
     renderStatus();
   }
 
-  /** 切换筛选或搜索后只保留当前结果里的选择 */
+  /** 只保留当前显示的行里的选择（列表还在读取或读取失败时不动） */
   function keepVisibleSelection() {
+    if (state.loading || state.loadError) return;
     const shown = new Set(view.list.map((p) => p.name));
     [...state.selected].forEach((n) => { if (!shown.has(n)) state.selected.delete(n); });
   }
@@ -940,6 +948,7 @@
     const content = $('#content');
     if (state.page === 'profiles') {
       view.list = filtered();
+      keepVisibleSelection();
       content.innerHTML = renderListPage();
       fitTags();
       syncSelectAll();
@@ -1855,8 +1864,10 @@
   }
   /**
    * 克隆沿用的设置（与编辑页的克隆预填相同）：平台、品牌、时区、语言、Canvas、WebGL 显卡、完整版本号、内存、分组、备注和
-   * 「没有检测到代理就不打开」；种子、CPU、文字参数重新生成，本机代理和固定内核不沿用。原环境用本机代理端口（失效即断网）时，
-   * 副本跟随系统代理、但没有检测到代理就不打开，不会悄悄变成直连。启动器不认的品牌按不指定（效果相同），无效的值不带。
+   * 「没有检测到代理就不打开」；种子、CPU、文字参数重新生成，本机代理和固定内核不沿用。原环境设了本机代理（不论地址是否有效），
+   * 或 requireProxy 不是 false（包括写坏的值）时，副本跟随系统代理、但没有检测到代理就不打开，不会悄悄变成可能直连。
+   * 启动器不认的品牌按不指定（效果相同），无效的值不带；没保存（或写坏了）WebGL 显卡、完整版本号的旧环境，副本用新建默认值
+   * （真实显卡、与内核一致），提示里照实说明（cloneHint）。
    */
   function cloneFields(p) {
     const R = FP.rules;
@@ -1873,8 +1884,29 @@
     if (p.deviceMemory != null && Number.isFinite(mem) && mem >= 0.25 && mem <= 32) out.deviceMemory = mem;
     if (typeof p.group === 'string' && p.group.trim() && !R.group(p.group)) out.group = p.group.trim();
     if (typeof p.note === 'string' && p.note && !R.note(p.note)) out.note = p.note;
-    if (p.requireProxy === true || R.parseLocalProxy(p.localProxy)) out.requireProxy = true;
+    if ((p.localProxy != null && p.localProxy !== '') || (p.requireProxy != null && p.requireProxy !== false)) out.requireProxy = true;
     return out;
+  }
+  /** 克隆对话框的说明：照实列出沿用的设置；用了新建默认值、改成“没有检测到代理就不打开”的单独说明 */
+  function cloneHint(p, fields) {
+    const cross = fields.platform === 'macos' || fields.platform === 'linux';
+    const kept = ['平台', '品牌', '时区', '语言', 'Canvas'], missing = [], defaults = [];
+    // macOS / Linux 新建时不写 gpu（按种子），与原环境相同
+    if ('gpu' in fields || cross) kept.push('WebGL 显卡'); else { missing.push('WebGL 显卡'); defaults.push('真实显卡'); }
+    if ('fullVersion' in fields) kept.push('完整版本号'); else { missing.push('完整版本号'); defaults.push('与内核一致'); }
+    kept.push('内存', '分组', '备注');
+    let text = `沿用${kept.join('、')}和「没有检测到代理就不打开」；种子、CPU 线程和文字渲染参数重新生成，本机代理和固定内核不沿用。`;
+    if (missing.length) {
+      text += `原环境没有保存（或写坏了）${missing.join('和')}，副本用新建的推荐默认值（${defaults.join('、')}），不沿用原环境按种子的设置。`;
+    }
+    const raw = p.localProxy != null && p.localProxy !== '';
+    if (raw) {
+      text += FP.rules.parseLocalProxy(p.localProxy) ? '原环境用本机代理端口，副本改为跟随系统代理、没有检测到代理就不打开。'
+        : '原环境的本机代理地址无效，副本改为跟随系统代理、没有检测到代理就不打开。';
+    } else if (fields.requireProxy && p.requireProxy !== true) {
+      text += '原环境的 requireProxy 值无效，副本按“没有检测到代理就不打开”。';
+    }
+    return text;
   }
 
   async function cloneProfile(name) {
@@ -1883,8 +1915,7 @@
     const fields = cloneFields(p);
     const res = await inputDialog({
       title: `克隆「${name}」`, label: '新环境名称', value: cloneName(name), ok: '克隆', secondary: '在编辑页调整…', maxLength: 64,
-      hint: `沿用平台、品牌、时区、语言、Canvas、WebGL 显卡、完整版本号、内存、分组、备注和「没有检测到代理就不打开」；种子、CPU 线程和文字渲染参数重新生成，本机代理和固定内核不沿用。${
-        FP.rules.parseLocalProxy(p.localProxy) ? '原环境用本机代理端口，副本改为跟随系统代理、没有检测到代理就不打开。' : ''}`,
+      hint: cloneHint(p, fields),
       validate: (v) => FP.rules.name(v, state.profiles.map((x) => x.name)),
       submit: async (v, action) => {
         if (action === 'secondary') return { edit: true, name: v };
@@ -2118,7 +2149,7 @@
       openEditor({ mode: 'edit', name: p.name });
     },
     'edit-selected': () => { const [name] = selectedNames(); if (name) handlers.edit({ dataset: { name } }); },
-    filter: (el) => { state.filter = el.dataset.filter; refreshList({ top: true, prune: true }); },
+    filter: (el) => { state.filter = el.dataset.filter; refreshList({ top: true }); },
     'group-menu': (el) => toggleMenu(el, () => {
       const { groups, ungrouped } = derived();
       const item = (value, label, count, disabled = false) => checkItem('menuitemradio', `data-action="set-group-filter" data-value="${esc(value)}"`,
@@ -2131,7 +2162,7 @@
     'set-group-filter': (el) => {
       closeMenu();
       state.group = el.dataset.value ?? ALL_GROUPS;
-      refreshList({ top: true, prune: true });
+      refreshList({ top: true });
     },
     sort: (el) => {
       const key = el.dataset.key;
@@ -2294,7 +2325,7 @@
   // 详细信息窗格里「启动参数」的展开状态跨选择保留（toggle 事件不冒泡，在捕获阶段听）
   document.addEventListener('toggle', (e) => { if (e.target.id === 'pane-args') state.argsOpen = e.target.open; }, true);
 
-  const onSearch = FP.debounce(() => { closeMenu(); refreshList({ top: true, prune: true }); }, 150);
+  const onSearch = FP.debounce(() => { closeMenu(); refreshList({ top: true }); }, 150);
   document.addEventListener('input', (e) => {
     if (e.target.id !== 'search') return;
     state.query = e.target.value;

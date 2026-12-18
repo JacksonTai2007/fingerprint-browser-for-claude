@@ -269,7 +269,8 @@ function Get-UiNumber($value, [double]$min, [double]$max, [switch]$Integer) {
     if ($null -eq $value -or $value -is [bool] -or -not ($value -is [string] -or $value -is [ValueType])) { return $null }
     $n = 0.0
     if (-not [double]::TryParse([string]$value, [Globalization.NumberStyles]::Float, $Invariant, [ref]$n)) { return $null }
-    if ($n -lt $min -or $n -gt $max -or ($Integer -and $n -ne [math]::Floor($n))) { return $null }
+    # TryParse 也认 "NaN"、"Infinity"，NaN 与任何数比较都为假：写成“在范围内”才算（与 Test-NumberInRange 相同），非有限数都过不去
+    if (-not ($n -ge $min -and $n -le $max) -or ($Integer -and $n -ne [math]::Floor($n))) { return $null }
     return $n
 }
 
@@ -358,12 +359,50 @@ function Test-UiCombination($Merged, [string[]]$Changed, $Errors) {
     }
 }
 
+# 名称里不能有的字符按码点查（代理对算一个字符），规则与 ui/js/rules.js 相同。Default_Ignorable_Code_Point 的全部区间
+# （首尾成对）：零宽字符、方向控制符、组合字形连接符、变体选择符、韩文填充符、标签字符等，显示为空白或什么都不显示，
+# 能做出和别的环境看起来一样的名字。
+$UiIgnorable = [int[]]@(0x00AD, 0x00AD, 0x034F, 0x034F, 0x061C, 0x061C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180F,
+                        0x200B, 0x200F, 0x202A, 0x202E, 0x2060, 0x206F, 0x3164, 0x3164, 0xFE00, 0xFE0F, 0xFEFF, 0xFEFF,
+                        0xFFA0, 0xFFA0, 0xFFF0, 0xFFF8, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0000, 0xE0FFF)
+$UiInvisibleCategories = @([Globalization.UnicodeCategory]::Control, [Globalization.UnicodeCategory]::Format,
+                           [Globalization.UnicodeCategory]::LineSeparator, [Globalization.UnicodeCategory]::ParagraphSeparator,
+                           [Globalization.UnicodeCategory]::Surrogate)
+
+function Get-UiNameCharError([string]$Name) {
+    # 逐个码点查：控制、格式、行 / 段分隔符、孤立的代理项、Default_Ignorable 都算不可见；空格只能是 U+0020；私用区和
+    # 字符表里没有的码点也拒绝（.NET Framework 的字符表较旧，较新的字符例如新表情会落到这里）。返回 '' 或提示。
+    for ($i = 0; $i -lt $Name.Length; $i++) {
+        $cat = [Globalization.CharUnicodeInfo]::GetUnicodeCategory($Name, $i)
+        $cp = [int]$Name[$i]
+        if ([char]::IsHighSurrogate($Name[$i]) -and $i + 1 -lt $Name.Length -and [char]::IsLowSurrogate($Name[$i + 1])) {
+            $cp = [char]::ConvertToUtf32($Name[$i], $Name[$i + 1])
+            $i++
+        }
+        for ($k = 0; $k -lt $UiIgnorable.Length; $k += 2) {
+            if ($cp -ge $UiIgnorable[$k] -and $cp -le $UiIgnorable[$k + 1]) { return '不能包含控制字符或零宽、方向控制等不可见字符' }
+        }
+        if ($UiInvisibleCategories -contains $cat) { return '不能包含控制字符或零宽、方向控制等不可见字符' }
+        if ($cat -eq [Globalization.UnicodeCategory]::SpaceSeparator -and $cp -ne 0x20) { return '不能包含全角空格、不换行空格等特殊空格，只能用普通空格' }
+        if ($cat -eq [Globalization.UnicodeCategory]::PrivateUse -or $cat -eq [Globalization.UnicodeCategory]::OtherNotAssigned) {
+            return '不能包含私用区字符或系统字符表里没有的字符（例如较新的表情符号）'
+        }
+    }
+    return ''
+}
+
 function Get-UiNameError($Name) {
-    # fp.ps1 Test-ProfileName，另加界面上的限制：长度、首尾空格、末尾的点、Windows 保留名
+    # fp.ps1 Test-ProfileName，另加界面上的限制：不可见字符和特殊空格、规范化（NFC）、长度、首尾空格、末尾的点、Windows 保留名
     if ($Name -isnot [string] -or [string]::IsNullOrWhiteSpace($Name)) { return '请输入环境名称' }
     if ($Name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { return '不能包含 \ / : * ? " < > | 等字符' }
-    # 启动器的参数检查不放过控制字符（这样的环境永远打不开）；零宽字符、方向控制符能做出和别的环境看起来一样的名字
-    if ($Name -match '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]') { return '不能包含控制字符或零宽、方向控制等不可见字符' }
+    # 启动器的参数检查不放过控制字符（这样的环境永远打不开）；零宽字符、方向控制符等能做出和别的环境看起来一样的名字
+    $bad = Get-UiNameCharError $Name
+    if ($bad) { return $bad }
+    # 同一个字可以有组合前后两种写法（é 与 e + U+0301），磁盘上是两个目录：只收规范化（NFC）的写法。
+    # 不能用 -cne 比较：PowerShell 的字符串比较按文化规则，把这两种写法当成相等
+    $nfc = $false
+    try { $nfc = $Name.IsNormalized([Text.NormalizationForm]::FormC) } catch {}
+    if (-not $nfc) { return '名称含未规范化的组合字符' }
     if ($Name -match '^\.+$') { return '名称不能只由点组成' }
     if ($Name.Length -gt 64) { return '最多 64 个字符' }
     if ($Name -cne $Name.Trim() -or $Name.EndsWith('.')) { return '名称不能以空格开头或结尾，也不能以点结尾' }
@@ -372,20 +411,52 @@ function Get-UiNameError($Name) {
     return ''
 }
 
+function Test-UiRoundTrip([IO.FileSystemInfo]$Item) {
+    # 名字能原样往返：Win32 路径规范化之后还是这个名字。名字以点或空格结尾的目录（WSL、\\?\ 路径或别的系统拷来的）会被
+    # 规范成旁边去掉点 / 空格的那个目录，对它读配置、改名、回收都会落到别的目录上
+    try { return [string]::Equals([IO.Path]::GetFileName([IO.Path]::GetFullPath($Item.FullName)), $Item.Name, [StringComparison]::Ordinal) }
+    catch { return $false }
+}
+
+function Get-UiTakenNames([string]$Except) {
+    # profiles 下已占用的名字（文件和目录，含隐藏项），不分大小写，另记规范化（NFC）后的写法；$Except 是不算在内的目录名
+    # （改名时的原目录）。新建、改名、导入的重名检查用它：profiles 按目录区分大小写时，Test-Path 只认完全相同的名字，
+    # 挡不住只差大小写的新目录
+    $taken = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    if (-not (Test-Path -LiteralPath $ProfilesDir -PathType Container)) { return , $taken }
+    foreach ($e in ([IO.DirectoryInfo]$ProfilesDir).EnumerateFileSystemInfos()) {
+        if ($Except -and [string]::Equals($e.Name, $Except, [StringComparison]::Ordinal)) { continue }
+        [void]$taken.Add($e.Name)
+        try { [void]$taken.Add($e.Name.Normalize()) } catch {}
+    }
+    return , $taken
+}
+
+function Test-UiNameTaken([string]$Name, $Taken) {
+    # $Taken 是 Get-UiTakenNames 的结果；Test-Path 另外挡住 8.3 短名这类 Windows 认作同一项的别名
+    return $Taken.Contains($Name) -or (Test-Path -LiteralPath (Join-Path $ProfilesDir $Name))
+}
+
 function Get-UiProfileDir($Name) {
     # 已有环境的目录：名称合法、就在 profiles 下一层、有 fingerprint.json，并且就是磁盘上的目录名（只允许大小写不同），
-    # 否则一律“没有这个环境”。Windows 会把结尾的点或空格、8.3 短名换成别的目录，这些别名都不算。
+    # 否则一律“没有这个环境”。只认名字能原样往返的目录（Test-UiRoundTrip）：Windows 会把结尾的点或空格、8.3 短名换成
+    # 别的目录，这些别名都不算。按目录区分大小写的 profiles 里可以有只差大小写的几个目录：这时哪个都不取（运行检查、
+    # 关闭都不分大小写，会作用到另一个上），按名称有歧义拒绝。
     # 返回的目录用磁盘上的真实名字（结果里的名称、改名和回收站用的路径都与目录完全一致）。
     $missing = New-FpError 'NOT_FOUND' "没有环境「$Name」"
     if ($Name -isnot [string] -or -not (Test-ProfileName $Name)) { throw $missing }
     $dir = Join-Path $ProfilesDir $Name
     $parent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($dir))
     if ($parent -ne [IO.Path]::GetFullPath($ProfilesDir).TrimEnd('\')) { throw $missing }
-    if (-not (Test-Path -LiteralPath (Join-Path $dir 'fingerprint.json') -PathType Leaf)) { throw $missing }
-    foreach ($d in ([IO.DirectoryInfo]$ProfilesDir).EnumerateDirectories()) {
-        if ([string]::Equals($d.Name, $Name, [StringComparison]::OrdinalIgnoreCase)) { return $d }
+    if (-not (Test-Path -LiteralPath $ProfilesDir -PathType Container)) { throw $missing }
+    $found = @(([IO.DirectoryInfo]$ProfilesDir).EnumerateDirectories() |
+        Where-Object { [string]::Equals($_.Name, $Name, [StringComparison]::OrdinalIgnoreCase) -and (Test-UiRoundTrip $_) })
+    if ($found.Count -gt 1) {
+        $list = @($found | ForEach-Object { "「$($_.Name)」" }) -join '、'
+        throw (New-FpError 'NOT_FOUND' "名称有歧义：profiles 里有只差大小写的多个目录（$list），不知道指的是哪一个，没有动其中任何一个。请先在资源管理器里把其中一个改成别的名字")
     }
-    throw $missing
+    if ($found.Count -eq 0 -or -not (Test-Path -LiteralPath (Join-Path $found[0].FullName 'fingerprint.json') -PathType Leaf)) { throw $missing }
+    return $found[0]
 }
 
 # ---------- 环境 ----------
@@ -412,19 +483,47 @@ function ConvertTo-UiSeed($Value) {
     return $Value
 }
 
+function Get-UiConfigReadError($Exception) {
+    # 读 fingerprint.json 失败时给界面的说明。PS 5.1 的 ConvertFrom-Json 报错常把整段文件附在消息里（旧 proxy 字段常带
+    # 账号密码）：只转述带类别的消息（启动器 Read-Config 抛的 INVALID_CONFIG 不含文件内容），其余一律换成固定文字
+    if ($Exception -and $Exception.Data['FpCode']) { return [string]$Exception.Message }
+    return 'fingerprint.json 读不了或不是有效的 JSON'
+}
+
+function ConvertTo-UiFinite($Value) {
+    # 手改的 fingerprint.json 可以写裸 NaN / Infinity（PS 5.1 的 ConvertFrom-Json 照收），ConvertTo-Json 又原样写出，界面
+    # 解析不了整个响应、列表变空。这样的数与启动器一样当作无效值：视图里为 null（数组、对象里的也一样）
+    if ($Value -is [double] -or $Value -is [single]) {
+        if ([double]::IsNaN($Value) -or [double]::IsInfinity($Value)) { return $null }
+        return $Value
+    }
+    if ($Value -is [array]) {
+        $list = New-Object System.Collections.ArrayList
+        foreach ($x in $Value) { [void]$list.Add((ConvertTo-UiFinite $x)) }
+        return , $list.ToArray()
+    }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $o = [ordered]@{}
+        foreach ($p in $Value.PSObject.Properties) { $o[$p.Name] = ConvertTo-UiFinite $p.Value }
+        return [pscustomobject]$o
+    }
+    return $Value
+}
+
 function ConvertTo-UiProfile([IO.DirectoryInfo]$Dir, $CommandLines) {
-    # fingerprint.json 里启动器认识的字段（$UiProfileKeys）原样返回，另加 name、running、lastLaunched、lastEngine、derived；
-    # 读不了时带 configError。其他键（旧版的 proxy 常带账号密码、未知键）不返回：界面用不到，它们原样留在文件里。
+    # fingerprint.json 里启动器认识的字段（$UiProfileKeys）原样返回（非有限的数为 null），另加 name、running、lastLaunched、
+    # lastEngine、derived；读不了时带 configError（不含文件内容）。其他键（旧版的 proxy 常带账号密码、未知键）不返回：
+    # 界面用不到，它们原样留在文件里。
     $o = [ordered]@{}
     $cfg = $null
     $problem = $null
-    try { $cfg = Read-Config $Dir.FullName } catch { $problem = $_.Exception.Message }
+    try { $cfg = Read-Config $Dir.FullName } catch { $problem = Get-UiConfigReadError $_.Exception }
     if (-not $problem -and $cfg -isnot [System.Management.Automation.PSCustomObject]) { $problem = '内容不是 JSON 对象' }
     if ($cfg -is [System.Management.Automation.PSCustomObject]) {
         foreach ($p in $cfg.PSObject.Properties) {
             # fp.ps1 读字段不分大小写（手改成 "Timezone" 也照样生效）：按规范名返回，界面看到的就是启动器实际用的值
             $known = $UiProfileKeys | Where-Object { $_ -eq $p.Name } | Select-Object -First 1
-            if ($known) { $o[$known] = $p.Value }
+            if ($known) { $o[$known] = ConvertTo-UiFinite $p.Value }
         }
     }
     if ($o.Contains('seed')) { $o['seed'] = ConvertTo-UiSeed $o['seed'] }
@@ -446,8 +545,10 @@ function ConvertTo-UiProfile([IO.DirectoryInfo]$Dir, $CommandLines) {
 }
 
 function Get-UiProfileDirs {
+    # 列表里的环境目录：profiles 下一层、名字能原样往返（Test-UiRoundTrip）、有 fingerprint.json。名字以点或空格结尾的
+    # 目录读到的是旁边那个目录的配置，不列出
     return @(Get-ChildItem -LiteralPath $ProfilesDir -Directory -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'fingerprint.json') -PathType Leaf })
+        Where-Object { (Test-UiRoundTrip $_) -and (Test-Path -LiteralPath (Join-Path $_.FullName 'fingerprint.json') -PathType Leaf) })
 }
 
 function Get-UiProfiles {
@@ -485,14 +586,15 @@ function Test-UiNewFields($Given, $Errors) {
     return $v
 }
 
-function New-UiConfig($Values, [string]$Dir) {
+function New-UiConfig($Values, [string]$Dir, [hashtable]$Used = $null) {
     # 新环境的 fingerprint.json：字段、默认值和顺序与 fp.ps1 新建环境相同。没给的 CPU / 文字参数按种子生成
     # （New-Concurrency / New-TextParams，避开其他环境在用的文字参数）；windows / 本机平台默认用真实显卡（gpu: real），
     # 完整版本号默认与内核一致（fullVersion: engine）；macOS 不写 CPU，macOS / Linux 不写 gpu（内核按种子档案）。
+    # -Used：批量新建 / 导入时调用方读好的已用文字参数（见 New-TextParams、Add-UiUsedText），省略时现读。
     $v = $Values
     $seed = $v['seed']
     $platform = if ($v.Contains('platform')) { $v['platform'] } else { 'windows' }
-    $text = if ($v.Contains('textContrast') -and $v.Contains('textGamma')) { $null } else { New-TextParams $seed $Dir }
+    $text = if ($v.Contains('textContrast') -and $v.Contains('textGamma')) { $null } else { New-TextParams $seed $Dir -Used $Used }
     $cfg = [ordered]@{
         seed     = $seed
         platform = $platform
@@ -514,6 +616,18 @@ function New-UiConfig($Values, [string]$Dir) {
     return [pscustomobject]$cfg
 }
 
+function Get-UiUsedText {
+    # 批量新建 / 导入开始时读一次全部现有环境在用的文字参数（Get-OtherTextParams；排除的是一个不存在的目录）
+    return Get-OtherTextParams (Join-Path $ProfilesDir ([guid]::NewGuid().ToString('N')))
+}
+
+function Add-UiUsedText([hashtable]$Used, $Cfg, [string]$Name, [bool]$Auto) {
+    # 刚写好的新环境：文字参数生效时（规则同 Get-OtherTextParams：按它实际用的内核判断，noise 不算）记进 $Used，
+    # 这一批后面的环境避开它。结果与每建一个都把 profiles 重读一遍相同。$Auto：自动选出的内核是否自然模式
+    $p = Get-EffectiveTextParams $Cfg (Test-FpEngineNatural $Cfg $Auto)
+    if ($p) { $Used["$(Format-Number $p.Contrast)/$(Format-Number $p.Gamma)"] = $Name }
+}
+
 function New-UiProfile($Fields) {
     # 新建一个环境：先查名称和全部字段，都通过才建目录、写配置
     if ($Fields -isnot [System.Management.Automation.PSCustomObject]) { throw (New-UiValidation ([ordered]@{ name = '参数无效' })) }
@@ -525,7 +639,7 @@ function New-UiProfile($Fields) {
     $name = $given['name']
     $given.Remove('name')
     $nameError = Get-UiNameError $name
-    if (-not $nameError -and (Test-Path -LiteralPath (Join-Path $ProfilesDir $name))) { $nameError = '已有同名环境' }
+    if (-not $nameError -and (Test-UiNameTaken $name (Get-UiTakenNames))) { $nameError = '已有同名环境' }
     if ($nameError) { $errors['name'] = $nameError }
     $v = Test-UiNewFields $given $errors
     if ($errors.Count) { throw (New-UiValidation $errors) }
@@ -549,7 +663,7 @@ function Update-UiProfile($Name, $Patch, $CommandLines) {
     if (-not $metaOnly -and (Test-UiRunning $dir.FullName $CommandLines)) {
         throw (New-FpError 'RUNNING' "环境「$($dir.Name)」正在运行，请先关闭该浏览器窗口再修改配置（分组和备注随时可以改）。")
     }
-    try { $cfg = Read-Config $dir.FullName } catch { throw (New-FpError 'INVALID_CONFIG' "环境「$($dir.Name)」的 fingerprint.json 无法读取：$($_.Exception.Message)") }
+    try { $cfg = Read-Config $dir.FullName } catch { throw (New-FpError 'INVALID_CONFIG' "环境「$($dir.Name)」的配置无法读取：$(Get-UiConfigReadError $_.Exception)") }
     if ($cfg -isnot [System.Management.Automation.PSCustomObject]) { throw (New-FpError 'INVALID_CONFIG' "环境「$($dir.Name)」的 fingerprint.json 不是 JSON 对象，请手动修复。") }
     $errors = [ordered]@{}
     $set = [ordered]@{}
@@ -692,7 +806,7 @@ function Get-UiJsonNumber($Value) {
 
 function Rename-UiProfile($Name, $NewName) {
     # renameProfile：改名就是移动环境目录，浏览器数据和 state.json 跟着走，指纹不变。运行中拒绝；新名过名称规则，
-    # 不能与 profiles 下其他环境、目录或文件重名（不分大小写）。只改大小写时 [IO.Directory]::Move 不能一步完成：
+    # 不能与 profiles 下其他环境、目录或文件重名（不分大小写，枚举比较）。只改大小写时 [IO.Directory]::Move 不能一步完成：
     # 经临时名两步移动，第二步失败时移回原名。
     $dir = Get-UiProfileDir $Name
     $cmd = @(Get-UiChromeCommandLines)
@@ -701,7 +815,7 @@ function Rename-UiProfile($Name, $NewName) {
     }
     $problem = Get-UiNameError $NewName
     $caseOnly = (-not $problem) -and [string]::Equals($NewName, $dir.Name, [StringComparison]::OrdinalIgnoreCase)
-    if (-not $problem -and -not $caseOnly -and (Test-Path -LiteralPath (Join-Path $ProfilesDir $NewName))) { $problem = '已有同名环境' }
+    if (-not $problem -and -not $caseOnly -and (Test-UiNameTaken $NewName (Get-UiTakenNames $dir.Name))) { $problem = '已有同名环境' }
     if ($problem) { throw (New-UiValidation ([ordered]@{ name = $problem })) }
     $target = Join-Path $ProfilesDir $NewName
     if (-not [string]::Equals($NewName, $dir.Name, [StringComparison]::Ordinal)) {
@@ -749,7 +863,8 @@ using System.Threading;
 namespace FingerprintBrowser {
     // 移到回收站：IFileOperation 删除（FOF_ALLOWUNDO），不弹任何对话框。外壳放不进回收站时会改成彻底删除，这里在它动手前
     // 取消整个操作：PostDeleteItem 成功却没有回收站里的新项（没进回收站，接下来就要逐个彻底删除），或 PreDeleteItem 的标志里
-    // 没有 TSF_DELETE_RECYCLE_IF_POSSIBLE（这一项要被彻底删除），都返回 E_ABORT。
+    // 没有 TSF_DELETE_RECYCLE_IF_POSSIBLE（这一项要被彻底删除），都返回 E_ABORT。PostDeleteItem 报这一项失败时（文件被占用、
+    // 没有权限）也返回 E_ABORT：不只靠 FOFX_EARLYFAILURE 停下，失败原因按 HRESULT 换成可读的文字。
     public static class FpRecycleBin {
         [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IShellItem {
@@ -815,12 +930,15 @@ namespace FingerprintBrowser {
 
         sealed class Sink : IFileOperationProgressSink {
             public bool Refused, Recycled;
+            // 第一个失败项的 HRESULT（PostDeleteItem 报的；不含这里自己中止的 E_ABORT），没有为 0
+            public int FailedHr;
             public int PreDeleteItem(uint dwFlags, IShellItem psiItem) {
                 if ((dwFlags & TSF_DELETE_RECYCLE_IF_POSSIBLE) == 0) { Refused = true; return E_ABORT; }
                 return 0;
             }
             public int PostDeleteItem(uint dwFlags, IShellItem psiItem, int hrDelete, IShellItem psiNewlyCreated) {
-                if (hrDelete < 0) return 0;
+                // 这一项失败：记下原因并停止整个操作，后面的项不再处理
+                if (hrDelete < 0) { if (FailedHr == 0 && hrDelete != E_ABORT) FailedHr = hrDelete; return E_ABORT; }
                 // 成功却没有回收站里的新项：没进回收站（外壳接下来会改成彻底删除）
                 if (psiNewlyCreated == null) { Refused = true; return E_ABORT; }
                 Recycled = true;
@@ -842,6 +960,25 @@ namespace FingerprintBrowser {
             public int ResumeTimer() { return 0; }
         }
 
+        // 外壳报的失败换成可读的原因（Data["FpHResult"] 是原始 HRESULT）。外壳把整个目录一次移走，失败时什么都没动
+        // （Move-FpToRecycleBin 再核对一次目录和配置都还在）。
+        static InvalidOperationException Fail(int hr) {
+            string why;
+            switch (unchecked((uint)hr)) {
+                // COPYENGINE_E_SHARING_VIOLATION_SRC / _DEST、ERROR_SHARING_VIOLATION、ERROR_LOCK_VIOLATION
+                case 0x80270027: case 0x80270028: case 0x80070020: case 0x80070021:
+                    why = "环境目录里有文件正被其他程序使用（浏览器可能还没完全退出），没有移动任何文件，请稍后再试"; break;
+                // COPYENGINE_E_ACCESS_DENIED_SRC / _DEST、E_ACCESSDENIED
+                case 0x80270021: case 0x80270022: case 0x80070005:
+                    why = "没有权限移动这个目录，没有移动任何文件"; break;
+                default:
+                    why = "外壳没能把它移到回收站（0x" + hr.ToString("X8") + "），没有移动任何文件"; break;
+            }
+            var e = new InvalidOperationException(why);
+            e.Data["FpHResult"] = hr;
+            return e;
+        }
+
         // 返回 "recycled"（进了回收站）、"refused"（外壳要彻底删除，已取消，什么都没删）或 "unknown"（没有报告结果）；
         // 其他失败抛异常。在单独的 STA 线程里做，与调用方的线程模型无关。
         public static string Recycle(string path) {
@@ -856,16 +993,18 @@ namespace FingerprintBrowser {
                     var fo = (IFileOperation)op;
                     fo.SetOperationFlags(Flags);
                     uint cookie = fo.Advise(sink);
+                    int hr = 0;
                     try {
                         Guid iid = typeof(IShellItem).GUID;
                         SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out item);
                         fo.DeleteItem(item, null);
-                        try { fo.PerformOperations(); }
-                        catch (COMException e) {
-                            if (!sink.Refused) throw new InvalidOperationException("外壳没能把它移到回收站（0x" + e.ErrorCode.ToString("X8") + "）：" + e.Message, e);
-                        }
+                        try { fo.PerformOperations(); } catch (COMException e) { hr = e.ErrorCode; }
                     } finally { fo.Unadvise(cookie); }
+                    // 失败项的原因优先：它返回 E_ABORT 之后，PerformOperations 报的可能只是“已中止”
+                    if (!sink.Refused && (sink.FailedHr < 0 || hr < 0)) throw Fail(sink.FailedHr < 0 ? sink.FailedHr : hr);
                     status = sink.Refused ? "refused" : sink.Recycled ? "recycled" : "unknown";
+                } catch (COMException e) {
+                    error = Fail(e.ErrorCode);
                 } catch (Exception e) {
                     error = e;
                 } finally {
@@ -877,14 +1016,28 @@ namespace FingerprintBrowser {
             worker.IsBackground = true;
             worker.Start();
             worker.Join();
-            if (error != null) throw new InvalidOperationException(error.Message, error);
+            if (error != null) throw error is InvalidOperationException ? error : new InvalidOperationException(error.Message, error);
             return status;
         }
     }
 }
 '@
         }
-        $status = [FingerprintBrowser.FpRecycleBin]::Recycle($Path)
+        $hadConfig = Test-Path -LiteralPath (Join-Path $Path 'fingerprint.json') -PathType Leaf
+        $status = $null
+        try { $status = [FingerprintBrowser.FpRecycleBin]::Recycle($Path) }
+        catch [System.Management.Automation.MethodInvocationException] {
+            # 去掉 PowerShell 包的一层（“使用 1 个参数调用 Recycle 时发生异常”），只留外壳失败的原因。原因里说“没有移动任何文件”：
+            # 先核对目录和配置都还在才这样说，否则请用户去回收站和环境目录里查看
+            $inner = $_.Exception.InnerException
+            if (-not $inner) { throw }
+            $intact = (Test-Path -LiteralPath $Path -PathType Container) -and
+                      (-not $hadConfig -or (Test-Path -LiteralPath (Join-Path $Path 'fingerprint.json') -PathType Leaf))
+            if ($intact) { throw $inner.Message }
+            $hr = $inner.Data['FpHResult']
+            $code = if ($null -ne $hr) { '0x{0:X8}' -f [int]$hr } else { $inner.GetType().Name }
+            throw "「$Path」没有完整移到回收站（$code），请到回收站和环境目录里查看。"
+        }
         if ($status -ceq 'refused') {
             throw "「$Path」放不进回收站（比这个盘的回收站容量大，或这个盘设置为删除时不移到回收站）：为免被彻底删除，没有删除它，请在资源管理器里处理，或先调大回收站容量。"
         }
@@ -1069,16 +1222,20 @@ function New-UiProfiles($Template, $Options) {
     $names = New-Object 'System.Collections.Generic.List[string]'
     if (-not ($errors.Contains('count') -or $errors.Contains('startIndex') -or $errors.Contains('namePrefix'))) {
         $width = ([string]$count).Length
+        $taken = Get-UiTakenNames
         for ($i = 0; $i -lt $count; $i++) {
             $name = $prefix + ([string]($start + $i)).PadLeft($width, '0')
             $problem = Get-UiNameError $name
-            if (-not $problem -and (Test-Path -LiteralPath (Join-Path $ProfilesDir $name))) { $problem = '已有同名环境' }
+            if (-not $problem -and (Test-UiNameTaken $name $taken)) { $problem = '已有同名环境' }
             if ($problem) { $errors['namePrefix'] = "「$name」：$problem"; break }
             $names.Add($name)
         }
     }
     if ($errors.Count) { throw (New-UiValidation $errors) }
     $seeds = Get-UiSeeds
+    # 已用的文字参数只读一次，每建好一个把它的组合加进去（Add-UiUsedText），不再每个环境都把 profiles 重读一遍
+    $used = Get-UiUsedText
+    $auto = [bool](Resolve-FpEngine $null).NaturalMode
     $cmd = @(Get-UiChromeCommandLines)
     $created = New-Object System.Collections.ArrayList
     $failed = New-Object System.Collections.ArrayList
@@ -1090,10 +1247,11 @@ function New-UiProfiles($Template, $Options) {
             $v = [ordered]@{}
             foreach ($k in $values.Keys) { $v[$k] = $values[$k] }
             $v['seed'] = New-UiSeed $seeds $name
-            $cfg = New-UiConfig $v $dir
+            $cfg = New-UiConfig $v $dir $used
             [void][IO.Directory]::CreateDirectory($dir)
             $made = $true
             Save-Config $dir $cfg
+            Add-UiUsedText $used $cfg $name $auto
             [void]$created.Add((ConvertTo-UiProfile ([IO.DirectoryInfo]$dir) $cmd))
         } catch {
             # 没写成配置的空目录删掉，免得挡住以后的同名新建
@@ -1145,7 +1303,7 @@ function Export-UiProfiles($Names) {
         $dir = Get-UiProfileDir $n
         $cfg = $null
         try { $cfg = Read-Config $dir.FullName }
-        catch { throw (New-FpError 'INVALID_CONFIG' "环境「$($dir.Name)」的 fingerprint.json 无法读取，没有导出：$($_.Exception.Message)") }
+        catch { throw (New-FpError 'INVALID_CONFIG' "环境「$($dir.Name)」的配置无法读取，没有导出：$(Get-UiConfigReadError $_.Exception)") }
         if ($cfg -isnot [System.Management.Automation.PSCustomObject]) {
             throw (New-FpError 'INVALID_CONFIG' "环境「$($dir.Name)」的 fingerprint.json 不是 JSON 对象，没有导出。")
         }
@@ -1255,8 +1413,14 @@ function Import-UiProfiles($Text, $Options) {
     if ($errors.Count) { throw (New-UiValidation $errors) }
 
     $seeds = Get-UiSeeds
-    $taken = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    foreach ($e in @(Get-ChildItem -LiteralPath $ProfilesDir -Force -ErrorAction SilentlyContinue)) { [void]$taken.Add($e.Name) }
+    $taken = Get-UiTakenNames
+    # regenerate：已用的文字参数只读一次，每导入一个把它的组合加进去（与 createProfiles 相同）
+    $used = $null
+    $auto = $false
+    if ($identity -ceq 'regenerate') {
+        $used = Get-UiUsedText
+        $auto = [bool](Resolve-FpEngine $null).NaturalMode
+    }
     $cmd = @(Get-UiChromeCommandLines)
     $created = New-Object System.Collections.ArrayList
     $skipped = New-Object 'System.Collections.Generic.List[string]'
@@ -1290,11 +1454,12 @@ function Import-UiProfiles($Text, $Options) {
                 $fields = [ordered]@{}
                 foreach ($k in $v.Keys) { if ($k -cnotin 'seed', 'hardwareConcurrency', 'textContrast', 'textGamma') { $fields[$k] = $v[$k] } }
                 $fields['seed'] = New-UiSeed $seeds $name
-                $cfg = New-UiConfig $fields $dir
+                $cfg = New-UiConfig $fields $dir $used
             }
             [void][IO.Directory]::CreateDirectory($dir)
             $made = $true
             Save-Config $dir $cfg
+            if ($null -ne $used) { Add-UiUsedText $used $cfg $name $auto }
             [void]$taken.Add($name)
             [void]$created.Add((ConvertTo-UiProfile ([IO.DirectoryInfo]$dir) $cmd))
         } catch {
@@ -1312,10 +1477,20 @@ function Open-UiFolder([string]$Path) {
 
 # ---------- 本机、内核与网络 ----------
 function ConvertTo-UiNetwork($Net) {
+    # 网络摘要（fp.ps1 Get-FpNetworkSummary）给界面的形状。coversHttps（系统代理管得到 HTTPS）、bypassAll（例外列表里有 *）、
+    # tun.routed（TUN 接管了外网路由）：摘要里没有这个字段时为 null，界面按“摘要不完整”处理（与 Get-FpDirectRisk 相同）；
+    # autoDetect（Windows「自动检测设置」）读不了时为 null，只用于显示；tun.routeError：查不清 TUN 是否接管外网路由的原因，没有为 ''
+    $has = { param($n) $null -ne $Net.PSObject.Properties[$n] }
     return [ordered]@{
         checkedAt   = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        systemProxy = [ordered]@{ enabled = [bool]$Net.SystemProxy; server = [string]$Net.ProxyServer; socks = [bool]$Net.Socks; pac = [string]$Net.PacUrl }
-        tun         = [ordered]@{ detected = (@($Net.TunAdapters).Count -gt 0); adapter = (@($Net.TunAdapters) -join ', '); routed = ($Net.TunRoute -eq $true) }
+        systemProxy = [ordered]@{
+            enabled = [bool]$Net.SystemProxy; server = [string]$Net.ProxyServer; socks = [bool]$Net.Socks; pac = [string]$Net.PacUrl
+            coversHttps = $(if (& $has 'ProxyHttps') { [bool]$Net.ProxyHttps } else { $null })
+            bypassAll   = $(if (& $has 'ProxyBypassAll') { [bool]$Net.ProxyBypassAll } else { $null })
+            autoDetect  = $(if ($Net.AutoDetect -is [bool]) { $Net.AutoDetect } else { $null })
+        }
+        tun         = [ordered]@{ detected = (@($Net.TunAdapters).Count -gt 0); adapter = (@($Net.TunAdapters) -join ', ')
+                                  routed = $(if (& $has 'TunRoute') { $Net.TunRoute -eq $true } else { $null }); routeError = [string]$Net.TunRouteError }
         ipv6        = [ordered]@{ bypassesTun = [bool]$Net.Ipv6Bypass; adapter = (@($Net.Ipv6Nics) -join ', ') }
     }
 }

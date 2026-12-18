@@ -22,8 +22,9 @@
  *   fullVersion          'engine' = 完整版本号与内核一致（品牌为 Chrome 时传 --fingerprint-brand-version）| 'seed'；缺失 = seed。新建默认 engine
  *   localProxy           'http://127.0.0.1:端口' 或 'socks5://127.0.0.1:端口'（1 – 65535）；缺失 = 跟随系统代理 / TUN。
  *                        有它时启动前先检查端口，没在监听就拒绝打开（PROXY_DOWN，失效即断网），通过后传 --proxy-server
- *   requireProxy         布尔，缺失 = false；只在没有 localProxy 时生效：没有系统代理、也没有接管外网路由（tun.routed）且 IPv6 不绕过的
- *                        TUN 时拒绝打开（NO_PROXY）。只有 PAC 不算（脚本可能返回 DIRECT）；规则见 util.js FP.requireProxyBlock
+ *   requireProxy         布尔，缺失 = false；只在没有 localProxy 时生效：既没有能挡住直连的系统代理（覆盖 HTTPS、没有 PAC、例外列表
+ *                        没有单独的 *），也没有接管外网路由、IPv6 不绕过的 TUN 时拒绝打开（NO_PROXY）。PAC 不算（脚本可能返回 DIRECT）；
+ *                        规则见 util.js FP.directRisk / FP.requireProxyBlock（fp.ps1 Get-FpDirectRisk）
  *   engine               固定使用的内核目录名（rules.js ENGINE_IDS 之一）；缺失或 '' = 自动（与 fp.ps1 的选择顺序相同）。
  *                        固定的内核不存在时拒绝打开（ENGINE_MISSING），不会换用别的内核
  *   group                分组：去首尾空白后 1 – 32 个字符，不含控制字符；启动器不读
@@ -46,16 +47,23 @@
  *     network }
  * ── Network（getOverview().network / runNetworkCheck，对应 fp.ps1 Get-NetworkProxySummary，只读）──
  *   { checkedAt,                                   毫秒时间戳
- *     systemProxy: { enabled, server, socks, pac }, enabled = ProxyEnable 且 ProxyServer 非空；server 为 ProxyServer 原文；
- *                                                  socks = 开着系统代理且含 socks= 条目；pac = AutoConfigURL 原文，没有为 ''
- *     tun: { detected, adapter, routed },          按名称识别的常见 TUN / VPN 网卡，多张时 adapter 用“, ”连接；routed = 访问外网的
- *                                                  IPv4 路由经过它（Tailscale、ZeroTier 这类组网 VPN 常驻却不接管，为 false）
+ *     systemProxy: { enabled, server, socks, pac,  enabled = ProxyEnable 且 ProxyServer 非空；server 为 ProxyServer 原文；
+ *                    coversHttps, bypassAll,       socks = 开着系统代理且含 socks= 条目；pac = AutoConfigURL 原文，没有为 ''；
+ *                    autoDetect },                 coversHttps = 开着系统代理，且 ProxyServer 不含 =（一个代理管所有协议）或有 https= / socks=
+ *                                                  条目；bypassAll = 开着系统代理，且例外列表 ProxyOverride 里有单独的 *（这两项摘要缺字段时
+ *                                                  为 null）；autoDetect = Windows「自动检测设置」（WPAD）开着没有，读不了为 null，只用于说明
+ *     tun: { detected, adapter, routed,            按名称识别的常见 TUN / VPN 网卡，多张时 adapter 用“, ”连接；routed = 104.16.0.1、
+ *            routeError },                         151.101.0.1、52.84.0.1、172.217.0.1 的出口网卡都是 TUN（Tailscale、ZeroTier 这类组网 VPN
+ *                                                  常驻却不接管，为 false；摘要缺字段时为 null）；routeError = 查不了路由的原因（例如 Find-NetRoute
+ *                                                  不可用），没有为 ''。coversHttps、bypassAll、routed 有一个为 null 时 FP.directRisk 只给“摘要不完整”
  *     ipv6: { bypassesTun, adapter } }             只在有 TUN 时检查：IPv6 默认路由走有公网地址的物理网卡、没有经过 TUN
- *   提醒规则见 util.js 的 FP.networkWarnings（对应 fp.ps1 Get-ConsistencyWarnings）；设了 localProxy 的环境不出这类提醒。
+ *   可能直连的原因见 util.js 的 FP.directRisk（fp.ps1 Get-FpDirectRisk），提醒见 FP.networkWarnings（Get-ConsistencyWarnings）；
+ *   设了 localProxy 的环境不出这类提醒。
  * ── Engines（listEngines）──
  *   { engines: [{ id, label, exists, naturalMode, features: string[],
  *                 version,                          内核版本（<版本>.manifest 文件名或 chrome.exe 的 ProductVersion），取不到为 null
- *                 check,                            'ok' | 'unverified'（旧构建，没有 fp-engine.json）| 'mismatch'（清单与目录不符，拒绝启动）；不存在时为 null。
+ *                 check,                            'ok'（清单相符：只核对内核名称、配方和 chrome.dll 大小，不核对文件内容）|
+ *                                                   'unverified'（旧构建，没有 fp-engine.json）| 'mismatch'（清单与目录不符，拒绝启动）；不存在时为 null。
  *                                                   原版内核（chromium）不是 repair_canvas.py 构建的，本来就没有清单：'unverified'，界面显示“原版内核”
  *                 pinned }],                        固定到这个内核的环境数
  *     version? }                                    当前（自动）内核的版本；按启动器的选择顺序排列
@@ -128,7 +136,8 @@
  *   字段校验失败：FP.ValidationError，fields 为 { 字段名: 提示 }，code 为 'INVALID_CONFIG'。
  *   其他失败：Error(message)，另带 code：'NOT_FOUND' | 'RUNNING' | 'INVALID_CONFIG' | 'INVALID_URL' |
  *   'PROXY_DOWN'（本机代理端口没在监听）| 'NO_PROXY'（按设置没检测到代理不打开）| 'ENGINE_MISSING'（固定的内核不在）|
- *   'ENGINE_MISMATCH'（内核构建清单与目录不符）（真实启动器还可能有 'EXTENSION_MISSING'）。message 可直接给用户看。
+ *   'ENGINE_MISMATCH'（内核构建清单与目录不符）（真实启动器还可能有 'EXTENSION_MISSING'；真实数据层在成功的响应读不出来时
+ *   抛 'BAD_RESPONSE'）。message 可直接给用户看。
  *
  * ── 接入真实启动器时的传输要求（已由 fp-ui.ps1 与 api.js 实现；这里只是说明，模拟层不涉及）──
  *   首选不开端口的进程内桥（例如 WebView2 的 chrome.webview.postMessage / host object）。若用本机 HTTP 接口：
@@ -180,14 +189,53 @@
     { id: 'chromium', label: '原版内核（Canvas 伪装禁用）', exists: true, naturalMode: false, version: engineVersion, check: 'unverified', features: [] },
   ];
 
-  // 系统代理开着（HTTP / 混合端口），TUN 也开着，IPv6 走物理网卡没经过 TUN：
-  // 按 fp.ps1 的规则，开着系统代理时 IPv6 不需要提醒，所以这里没有网络提醒。
-  let network = {
-    checkedAt: Date.now() - 4 * MIN,
-    systemProxy: { enabled: true, server: '127.0.0.1:7890', socks: false, pac: '' },
-    tun: { detected: true, adapter: 'Mihomo', routed: true },
-    ipv6: { bypassesTun: true, adapter: 'WLAN' },
+  // 系统代理开着（HTTP / 混合端口，一个地址管所有协议），TUN 也开着，IPv6 走物理网卡没经过 TUN：
+  // 系统代理能挡住直连（FP.directRisk 为空），开着系统代理时 IPv6 不需要提醒，所以这里没有网络提醒。
+  // Windows 默认开着「自动检测设置」：网络页只作说明，不算风险。
+  const NETWORKS = {
+    default: {
+      systemProxy: { enabled: true, server: '127.0.0.1:7890', socks: false, pac: '', coversHttps: true, bypassAll: false, autoDetect: true },
+      tun: { detected: true, adapter: 'Mihomo', routed: true, routeError: '' },
+      ipv6: { bypassesTun: true, adapter: 'WLAN' },
+    },
+    // 只开着 Tailscale：组网 VPN 不接管访问外网的路由，跟随系统的环境会直连
+    tailscale: {
+      systemProxy: { enabled: false, server: '', socks: false, pac: '', coversHttps: false, bypassAll: false, autoDetect: true },
+      tun: { detected: true, adapter: 'Tailscale', routed: false, routeError: '' },
+      ipv6: { bypassesTun: false, adapter: '' },
+    },
+    // 只有 PAC：脚本可能对网站返回 DIRECT
+    pac: {
+      systemProxy: { enabled: false, server: '', socks: false, pac: 'http://127.0.0.1:7890/pac', coversHttps: false, bypassAll: false, autoDetect: true },
+      tun: { detected: false, adapter: '', routed: false, routeError: '' },
+      ipv6: { bypassesTun: false, adapter: '' },
+    },
+    // 系统代理加 PAC：Chromium 先按 PAC 走
+    'proxy-pac': {
+      systemProxy: { enabled: true, server: '127.0.0.1:7890', socks: false, pac: 'http://192.168.1.1/proxy.pac', coversHttps: true, bypassAll: false, autoDetect: false },
+      tun: { detected: false, adapter: '', routed: false, routeError: '' },
+      ipv6: { bypassesTun: false, adapter: '' },
+    },
+    // 按协议的系统代理只有 http=：HTTPS 网站直连
+    'http-only': {
+      systemProxy: { enabled: true, server: 'http=127.0.0.1:7890', socks: false, pac: '', coversHttps: false, bypassAll: false, autoDetect: false },
+      tun: { detected: false, adapter: '', routed: false, routeError: '' },
+      ipv6: { bypassesTun: false, adapter: '' },
+    },
+    // TUN 开着但查不了路由表
+    'route-error': {
+      systemProxy: { enabled: false, server: '', socks: false, pac: '', coversHttps: false, bypassAll: false, autoDetect: null },
+      tun: { detected: true, adapter: 'Clash', routed: false, routeError: 'Find-NetRoute 不可用' },
+      ipv6: { bypassesTun: false, adapter: '' },
+    },
+    // 什么都没有
+    none: {
+      systemProxy: { enabled: false, server: '', socks: false, pac: '', coversHttps: false, bypassAll: false, autoDetect: false },
+      tun: { detected: false, adapter: '', routed: false, routeError: '' },
+      ipv6: { bypassesTun: false, adapter: '' },
+    },
   };
+  let network = { checkedAt: Date.now() - 4 * MIN, ...clone(NETWORKS.default) };
   // 本机正在监听的端口：端口 → 进程（null 表示在监听但查不到进程）
   const listening = new Map([
     [7890, { pid: 10464, name: 'verge-mihomo.exe' }],
@@ -440,17 +488,11 @@
   const EXPORT_KEYS = ['seed', 'platform', 'brand', 'timezone', 'lang', 'canvas', 'hardwareConcurrency', 'textContrast', 'textGamma', 'deviceMemory',
     'gpu', 'fullVersion', 'engine', 'localProxy', 'requireProxy', 'group', 'note', 'created'];
   const FORMAT = 'fingerprint-browser.profiles';
-  const inRange = (v, lo, hi) => {
-    const n = typeof v === 'number' ? v : isStr(v) && v.trim() ? Number(v) : NaN;
-    return Number.isFinite(n) && n >= lo && n <= hi;
-  };
   const FIELD_RULES = {
     seed: R.seed, platform: R.platform, brand: R.brand,
     timezone: (v) => R.timezone(v, TIMEZONES), lang: (v) => R.lang(v, LOCALES),
-    hardwareConcurrency: (v) => (inRange(v, 1, 1024) && Number.isInteger(Number(v)) ? '' : 'CPU 线程取 1 – 1024 的整数'),
-    textContrast: (v) => (inRange(v, 0, 1) ? '' : 'contrast 取值 0 – 1'),
-    textGamma: (v) => (inRange(v, 1, 2.2) ? '' : 'gamma 取值 1 – 2.2'),
-    deviceMemory: (v) => (inRange(v, 0.25, 32) ? '' : '内存取值 0.25 – 32 GB'),
+    // 数字字段在 rules.js：NaN、Infinity 一律无效
+    hardwareConcurrency: R.hardwareConcurrency, textContrast: R.textContrast, textGamma: R.textGamma, deviceMemory: R.deviceMemory,
     gpu: (v) => R.gpu(v), fullVersion: R.fullVersion, localProxy: R.localProxy, requireProxy: R.requireProxy,
     engine: R.engine, group: R.group, note: R.note,
   };
@@ -543,7 +585,8 @@
       const fix = R.timezoneFix(cfg.timezone, TIMEZONES);
       throw fail('INVALID_CONFIG', `环境「${name}」的时区「${cfg.timezone}」内核不认识，会悄悄回落到本机时区${fix ? `（正确写法：${fix}）` : ''}。`);
     }
-    if (R.lang(cfg.lang, LOCALES)) throw fail('INVALID_CONFIG', `环境「${name}」的语言「${cfg.lang}」内核没有对应语言包，Intl 会回落到本机区域。`);
+    const langErr = R.lang(cfg.lang, LOCALES);
+    if (langErr) throw fail('INVALID_CONFIG', `环境「${name}」的语言「${cfg.lang}」：${langErr}。`);
     if (R.seed(cfg.seed)) throw fail('INVALID_CONFIG', `环境「${name}」的 fingerprint.json 中 seed 不是正整数：${cfg.seed}。请在编辑页换一个种子。`);
     if (R.platform(cfg.platform)) throw fail('INVALID_CONFIG', `环境「${name}」的 fingerprint.json 中 platform 无效：${cfg.platform}。只能是 windows、macos 或 linux。`);
     if (R.brandChars(cfg.brand)) throw fail('INVALID_CONFIG', `环境「${name}」的 fingerprint.json 中 brand 无效：${cfg.brand}。只能由字母、数字和 . _ - 组成（例如 Chrome）。`);
@@ -562,7 +605,7 @@
     if (!engine || engine.exists === false) {
       throw fail('ENGINE_MISSING', engine ? `固定使用的内核 ${engine.id} 不存在（找不到 ${INSTALL_DIR}\\${engine.id}\\chrome.exe）。不会改用其他内核：请安装这个内核，或把内核改回自动。` : '没有可用的内核。');
     }
-    if (engine.check === 'mismatch') throw fail('ENGINE_MISMATCH', `内核 ${engine.id} 的构建清单 fp-engine.json 与目录不符（id 或 chrome.dll 大小不同），已拒绝启动：目录里可能是别的内核，请重新构建。`);
+    if (engine.check === 'mismatch') throw fail('ENGINE_MISMATCH', `内核 ${engine.id} 的构建清单 fp-engine.json 与目录不符（id、配方或 chrome.dll 大小不同），已拒绝启动：目录里可能是别的内核，请重新构建。`);
     if (cfg.fullVersion === 'engine' && cfg.brand === 'Chrome' && !engine.version) {
       throw fail('INVALID_CONFIG', `环境「${name}」的完整版本号设为与内核一致，但读不到内核 ${engine.id} 的版本，已拒绝启动。`);
     }
@@ -612,7 +655,12 @@
       if (entry.running && !metaOnly) throw fail('RUNNING', `环境「${name}」正在运行，请先关闭该浏览器窗口再修改配置（分组和备注随时可以改）。`);
       const errors = checkFields(p);
       if (p.name != null && p.name !== name) errors.name = '改名请用「重命名」';
-      checkGpu(errors, p.platform !== undefined ? p.platform : entry.cfg.platform, p.gpu !== undefined ? p.gpu : entry.cfg.gpu);
+      // 跨字段规则只在这次改了 gpu 或平台时按合并后的配置查（fp-ui.ps1 Test-UiCombination）：配置里原有的无效值
+      // 不挡只改分组 / 备注等其他字段的补丁（值本身由 checkFields 只查补丁里出现的键）
+      if (keys.includes('gpu') || keys.includes('platform')) {
+        const gpu = p.gpu !== undefined ? p.gpu : entry.cfg.gpu, pl = p.platform !== undefined ? p.platform : entry.cfg.platform;
+        if (!errors.gpu && !errors.platform && gpu === 'real') { const msg = R.gpu('real', isStr(pl) ? pl : ''); if (msg) errors.gpu = msg; }
+      }
       if (Object.keys(errors).length) throw new ValidationError(errors);
       for (const k of keys) {
         const v = p[k];
@@ -905,7 +953,7 @@
     },
   };
 
-  // 只供手动测试模拟层（控制台里调用），不属于接口：模拟用户关掉浏览器窗口、切换网络状态、代理端口和内核状态
+  // 只供手动测试模拟层（控制台里调用），不属于接口：模拟用户关掉浏览器窗口、切换网络状态、代理端口和内核状态、手改配置
   FP.mock = {
     closeWindow(name) { const e = find(name); if (e) e.running = false; return !!e; },
     setNetwork(patch = {}) {
@@ -913,6 +961,19 @@
         systemProxy: { ...network.systemProxy, ...patch.systemProxy },
         tun: { ...network.tun, ...patch.tun }, ipv6: { ...network.ipv6, ...patch.ipv6 } };
       return clone(network);
+    },
+    /** 换成一种预设的网络状态（之后点网络页的「重新检测」才会显示）：default、tailscale、pac、proxy-pac、http-only、route-error、none */
+    useNetwork(name) {
+      if (!has(NETWORKS, name)) throw new Error(`没有网络预设 ${name}：${Object.keys(NETWORKS).join('、')}`);
+      network = { checkedAt: network.checkedAt, ...clone(NETWORKS[name]) };
+      return clone(network);
+    },
+    /** 像手改 fingerprint.json 一样直接改配置原文（不检查）：值为 null 的键写成 null，键不存在用 FP.mock.setConfig(name, { k: undefined }) 删除 */
+    setConfig(name, patch = {}) {
+      const e = find(name);
+      if (!e) return null;
+      for (const [k, v] of Object.entries(patch)) { if (v === undefined) delete e.cfg[k]; else e.cfg[k] = clone(v); }
+      return clone(e.cfg);
     },
     /** owner 为 { pid, name } 或 null（在监听但查不到进程）；false 表示不再监听 */
     setListening(port, owner = null) { if (owner === false) listening.delete(port); else listening.set(port, owner); return [...listening.keys()]; },

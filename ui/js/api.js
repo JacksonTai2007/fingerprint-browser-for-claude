@@ -8,6 +8,7 @@
  * 界面窗口的浏览器可能把地址和会话存储写进 ui-data 的会话记录，进程命令行里也有这个地址：
  * 令牌只在本次界面服务运行期间有效，能读到这些的人本来也能直接改 profiles，所以不另作防护。
  * 出错：非 2xx 时响应体为 { error: { code, message, fields? } }；有 fields 时抛 FP.ValidationError，否则抛带 code 的 Error。
+ * 2xx 但响应体不是合法 JSON 时抛 code 为 'BAD_RESPONSE' 的 Error（启动器返回了无法解析的数据），不返回 null。
  */
 (function () {
   'use strict';
@@ -40,9 +41,13 @@
     } catch {
       throw fail('DISCONNECTED', '连不上启动器的界面服务，它可能已经退出：请关闭这个窗口，从启动器重新打开界面。');
     }
-    let data = null;
-    try { data = await res.json(); } catch { data = null; }
-    if (res.ok) return data;
+    let data = null, parsed = true;
+    try { data = await res.json(); } catch { data = null; parsed = false; }
+    // 成功的响应读不出来（例如配置里有 NaN，PowerShell 写出了不合法的 JSON）：报错，不能当成空结果（列表会显示成“没有环境”）
+    if (res.ok) {
+      if (!parsed) throw fail('BAD_RESPONSE', '启动器返回了无法解析的数据');
+      return data;
+    }
     const err = (data && data.error) || {};
     if (err.fields && typeof err.fields === 'object' && Object.keys(err.fields).length) throw new FP.ValidationError(err.fields);
     throw fail(err.code || `HTTP_${res.status}`, err.message || `启动器返回了错误（HTTP ${res.status}）`);

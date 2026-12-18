@@ -4,9 +4,11 @@
 Start-Process、Get-CimInstance、Read-Host 等由包装脚本替换。大批校验用例通过“探针”在 fp.ps1 的作用域里
 直接调用 Start-FingerprintProfile / Get-FpLaunchPlan（fp.ps1 -Ui 会点源测试目录里的 fp-ui.ps1，这里换成探针）。
 """
+import contextlib
 import ctypes
 from datetime import datetime
 import hashlib
+import io
 import json
 import re
 import os
@@ -31,6 +33,8 @@ function Read-Host {
     if ($global:answerIndex -ge $global:answers.Count) { throw "UNEXPECTED_PROMPT: $Prompt" }
     $answer = [string]$global:answers[$global:answerIndex]
     $global:answerIndex++
+    # 模拟用户停在菜单时网络变了（例如关掉了代理）：回答之后换成 TEST_NET_AFTER
+    if ($env:TEST_NET_AFTER) { $global:testNet = $env:TEST_NET_AFTER | ConvertFrom-Json }
     return $answer
 }
 function Get-CimInstance {
@@ -395,14 +399,65 @@ def make_engine(root, engine, locales=LOCALES, version=VERSION):
     return directory
 
 
-def net(system=False, pac=False, tuns=(), tun_route=None, ipv6=()):
-    """Get-NetworkProxySummary 形状的合成网络状态。tun_route：TUN 是否接管了访问外网的路由（默认有 TUN 就接管）；
+PAC_URL = 'http://127.0.0.1/proxy.pac'
+# Get-FpDirectRisk 的原因（跨层约定 A：fp.ps1、ui/js/util.js 逐字相同），{} 是占位
+RISK = {
+    'R1': '设置了 PAC 自动代理（{}）：Chromium 优先按 PAC 脚本决定，脚本可能对网站返回 DIRECT，手动代理只在取不到脚本时才用',
+    'R2': '只有 PAC 自动代理（{}）：脚本可能对网站返回 DIRECT，代理软件没开、取不到脚本时 Chromium 也会直连',
+    'R3': '系统代理（{}）只有按协议的条目，没有 https= 或 socks=：HTTPS 网站会直连',
+    'R4': '系统代理的例外列表里有 *：所有网站都不走代理',
+    'R5': 'TUN 网卡 {} 没有接管访问外网的路由（例如 Tailscale、ZeroTier 只接管组网流量）',
+    'R5b': '无法确认 TUN 网卡 {} 是否接管访问外网的路由（{}）',
+    'R6': 'IPv6 默认路由走网卡 {}，没有经过 TUN：支持 IPv6 的网站会看到真实 IPv6。请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6',
+    'R7': '没有检测到系统代理、PAC 或 TUN',
+    'R8': '网络摘要不完整，无法确认有没有代理',
+}
+# Get-FpTunRoute 依次查询的公网地址（约定 A）
+ROUTE_PROBES = ['104.16.0.1', '151.101.0.1', '52.84.0.1', '172.217.0.1']
+NET_KEYS = ['SystemProxy', 'ProxyServer', 'ProxyHttps', 'ProxyBypassAll', 'Pac', 'PacUrl', 'AutoDetect', 'TunAdapters', 'TunRoute',
+            'TunRouteError', 'HasProxyOrTun', 'Ipv6Bypass', 'Ipv6Nics', 'Socks', 'SocksHttps']
+
+
+def blocked(*reasons):
+    """requireProxy 的拒绝文字（Get-FpRequireProxyBlock）。"""
+    return '按设置不打开：' + '；'.join(reasons)
+
+
+def covers_https(server):
+    """fp.ps1 Test-FpProxyHttps：不含 '=' 是一个代理管所有协议；按协议写时要有键为 https 或 socks 的条目（去空白、不分大小写）。"""
+    if '=' not in server:
+        return True
+    return any(e.index('=') > 0 and e.split('=', 1)[0].strip().lower() in ('https', 'socks') for e in server.split(';') if '=' in e)
+
+
+# Test-FpProxyHttps / Test-FpProxyBypassAll 的用例：(值, 期望)
+HTTPS_CASES = [('127.0.0.1:7890', True), ('http://127.0.0.1:7890', True), ('http=127.0.0.1:7890', False),
+               ('ftp=127.0.0.1:7890', False), ('http=127.0.0.1:7890;https=127.0.0.1:7890', True),
+               ('http=127.0.0.1:7890;socks=127.0.0.1:7891', True), (' HTTPS = 127.0.0.1:7890', True), ('Socks=127.0.0.1:1', True),
+               ('http=127.0.0.1:7890;socks5=127.0.0.1:7891', False), ('https2=127.0.0.1:1', False), ('=127.0.0.1:1', False),
+               ('http=a;=https', False)]
+BYPASS_CASES = [('', False), ('<local>', False), ('*', True), ('<local>; * ;10.*', True), ('*.local;127.*', False), ('**', False),
+                ('<-loopback>;*', True), ('*;', True)]
+
+
+def ps_list(pairs):
+    """(值, 期望) 列表里的值写成 PowerShell 数组字面量（单引号字符串）。"""
+    return '@(' + ', '.join("'" + value.replace("'", "''") + "'" for value, _ in pairs) + ')'
+
+
+def net(system=False, pac=False, tuns=(), tun_route=None, ipv6=(), server='127.0.0.1:7890', override='', route_error='',
+        auto_detect=None):
+    """Get-NetworkProxySummary 形状的合成网络状态。server / override：系统代理的 ProxyServer / ProxyOverride；
+    tun_route：TUN 是否接管了访问外网的路由（默认有 TUN、查路由没出错就接管）；route_error：查路由出错的原因；
     ipv6：IPv6 默认路由绕过 TUN 的网卡。"""
-    return {'SystemProxy': system, 'ProxyServer': '127.0.0.1:7890' if system else '', 'Pac': pac,
-            'PacUrl': 'http://127.0.0.1/proxy.pac' if pac else '', 'TunAdapters': list(tuns),
-            'TunRoute': bool(tuns) if tun_route is None else tun_route,
-            'HasProxyOrTun': bool(system or pac or tuns), 'Ipv6Bypass': bool(ipv6), 'Ipv6Nics': list(ipv6), 'Socks': False,
-            'SocksHttps': False}
+    server = server if system else ''
+    socks = system and re.search(r'(^|;)\s*socks=', server, re.I) is not None
+    return {'SystemProxy': system, 'ProxyServer': server, 'ProxyHttps': system and covers_https(server),
+            'ProxyBypassAll': system and '*' in [x.strip() for x in override.split(';')],
+            'Pac': pac, 'PacUrl': PAC_URL if pac else '', 'AutoDetect': auto_detect, 'TunAdapters': list(tuns),
+            'TunRoute': (bool(tuns) and not route_error) if tun_route is None else tun_route, 'TunRouteError': route_error,
+            'HasProxyOrTun': bool(system or pac or tuns), 'Ipv6Bypass': bool(ipv6), 'Ipv6Nics': list(ipv6), 'Socks': socks,
+            'SocksHttps': socks and re.search(r'(^|;)\s*https=', server, re.I) is None}
 
 
 def install_wrapper(root):
@@ -859,7 +914,8 @@ def data_files_check():
 
 
 def builder_check():
-    """tools/repair_canvas.py：先在 <目标>.partial-<pid> 构建、回读核对后改名，最后写 fp-engine.json；失败不留目标目录。"""
+    """tools/repair_canvas.py：在 <目标>.partial-<pid> 里写好 chrome.dll 和 fp-engine.json、回读核对后才改名（目标目录一出现就带着清单）；
+    失败不留目标目录；以前中断留下的 <目标>.partial-* 只提示、不删除。"""
     sys.path.insert(0, str(SOURCE / 'tools'))
     import repair_canvas
     assert repair_canvas.recipe_name(True, True, True, True, True) == 'privacy'
@@ -877,7 +933,18 @@ def builder_check():
         data = bytearray(original)
         data[5:9] = b'ABCD'
         target = tmp / 'chromium-privacy-150'
-        manifest = repair_canvas.write_engine(source, target, data, [(5, b'ABCD')], 'privacy', VERSION)
+        # 改名的那一刻清单已经在 .partial 里：有目标目录就一定有清单
+        renames, real_rename = [], Path.rename
+
+        def watching_rename(self, destination):
+            renames.append((self.name, Path(destination).name, (self / 'fp-engine.json').is_file()))
+            return real_rename(self, destination)
+        Path.rename = watching_rename
+        try:
+            manifest = repair_canvas.write_engine(source, target, data, [(5, b'ABCD')], 'privacy', VERSION)
+        finally:
+            Path.rename = real_rename
+        assert renames == [(f'chromium-privacy-150.partial-{os.getpid()}', 'chromium-privacy-150', True)], renames
         assert sorted(p.name for p in tmp.iterdir()) == ['chromium-privacy-150', 'source'], list(tmp.iterdir())
         assert (target / 'chrome.dll').read_bytes() == bytes(data) and (source / 'chrome.dll').read_bytes() == original
         assert (target / 'sub/x.bin').read_bytes() == b'x' * 10 and (target / 'locales/en-US.pak').exists()
@@ -911,7 +978,12 @@ def builder_check():
         def incomplete(source_dir, partial, payload, changes):
             (partial / 'sub/x.bin').unlink()
             return real_verify(source_dir, partial, payload, changes)
-        for replacement, changes in ((broken, []), (corrupting, [(5, b'ABCD')]), (corrupting, []), (incomplete, [])):
+
+        def bad_manifest(source_dir, partial, payload, changes):
+            (partial / 'fp-engine.json').write_text('{"id": "chromium-privacy-150"}', encoding='utf-8')
+            return real_verify(source_dir, partial, payload, changes)
+        for replacement, changes in ((broken, []), (corrupting, [(5, b'ABCD')]), (corrupting, []), (incomplete, []),
+                                     (bad_manifest, [])):
             repair_canvas._verify_build = replacement
             try:
                 repair_canvas.write_engine(source, failing, data, changes, 'canvas', VERSION)
@@ -921,7 +993,46 @@ def builder_check():
             finally:
                 repair_canvas._verify_build = real_verify
             assert not failing.exists() and not list(tmp.glob('*.partial-*')), replacement.__name__
-    print('PASS: tools/repair_canvas.py builds in <target>.partial-<pid>, verifies the read-back, renames, then writes fp-engine.json; failures leave no target and no partial directory')
+        # 写清单失败：以前目标目录已经改好名、只是没有清单（启动器当成“未验证”的旧构建）；现在目标目录不出现
+        real_write_text = Path.write_text
+
+        def failing_write_text(self, *args, **kwargs):
+            if self.name == 'fp-engine.json':
+                raise OSError('模拟：写清单失败')
+            return real_write_text(self, *args, **kwargs)
+        Path.write_text = failing_write_text
+        try:
+            repair_canvas.write_engine(source, failing, data, [], 'canvas', VERSION)
+            raise AssertionError('a failed manifest write did not fail the build')
+        except OSError:
+            pass
+        finally:
+            Path.write_text = real_write_text
+        assert not failing.exists() and not list(tmp.glob('*.partial-*')), list(tmp.iterdir())
+        # 以前被强行中断的构建留下的 <目标>.partial-*：开始构建时提示可以删除，但不自动删除（进程号可能被复用）
+        stale = tmp / 'chromium-canvas-fixed-150.partial-1'
+        (stale / 'locales').mkdir(parents=True)
+        (stale / 'chrome.dll').write_bytes(b'left over')
+        other_stale = tmp / 'chromium-privacy-150.partial-2'
+        other_stale.mkdir()
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            built = repair_canvas.write_engine(source, failing, data, [], 'canvas', VERSION)
+        text = printed.getvalue()
+        assert str(stale) in text and '中断的构建留下的' in text and '可以删除' in text, text
+        assert str(other_stale) not in text, ('a partial directory of another target was reported', text)
+        assert stale.is_dir() and (stale / 'chrome.dll').read_bytes() == b'left over' and other_stale.is_dir()
+        assert built['id'] == 'chromium-canvas-fixed-150' and built['recipe'] == 'canvas'
+        assert json.loads((failing / 'fp-engine.json').read_text('utf-8')) == built
+        printed = io.StringIO()
+        shutil.rmtree(failing)
+        shutil.rmtree(stale)
+        with contextlib.redirect_stdout(printed):
+            repair_canvas.write_engine(source, failing, data, [], 'canvas', VERSION)
+        assert 'partial' not in printed.getvalue(), printed.getvalue()
+    print('PASS: tools/repair_canvas.py writes chrome.dll and fp-engine.json in <target>.partial-<pid>, verifies the read-back, '
+          'then renames (the target never exists without its manifest); failures leave no target and no partial directory; '
+          'leftover partial directories of the same target are reported and kept')
     return repair_canvas
 
 
@@ -929,8 +1040,8 @@ def new_fields_check(repair_canvas):
     with tempfile.TemporaryDirectory(prefix='fp-fields-test-') as directory:
         root = Path(directory).resolve()
         for engine in ENGINES:
-            # 原版内核少几个语言包：语言按“该环境实际用的内核”核对
-            locales = [x for x in LOCALES if x not in ('ja', 'zh-TW', 'ko')] if engine == 'chromium' else LOCALES + ['sw-KE']
+            # 原版内核少几个语言包：语言按“该环境实际用的内核”核对。sr-Latn：带文字子标签、但内核有同名语言包的写法
+            locales = [x for x in LOCALES if x not in ('ja', 'zh-TW', 'ko')] if engine == 'chromium' else LOCALES + ['sw-KE', 'sr-Latn']
             make_engine(root, engine, locales)
         shutil.copy2(SOURCE / 'fp.ps1', root / 'fp.ps1')
         shutil.copytree(SOURCE / 'extensions', root / 'extensions')
@@ -968,12 +1079,22 @@ def new_fields_check(repair_canvas):
                    *([f'正确写法：{hint}'] if hint else []))
         for tz in ('UTC ', '', 'America/New York'):
             refuse(f'tz-charset {tz!r}', cfg_of(timezone=tz), 'INVALID_CONFIG', '时区或语言无效')
-        # FP-01 语言：该环境实际用的内核要有语言包
-        for lang in ('en-US', 'en-AU', 'de-DE', 'de', 'zh-HK', 'zh-Hant-TW', 'es-MX', 'en', 'pt', 'pt-AO', 'fil',
-                     'sr-Latn-RS', 'sw-KE', 'ja-JP'):
+        # FP-01 语言（约定 C）：内核按主语言处理的写法，并且该环境实际用的内核要有语言包
+        for lang in ('en-US', 'en-AU', 'de-DE', 'de', 'zh-HK', 'zh-TW', 'es-MX', 'es-419', 'en', 'pt', 'pt-AO', 'fil',
+                     'sw-KE', 'ja-JP', 'sr-Latn', 'pt-BR'):
             good(f'lang-ok {lang}', cfg_of(lang=lang))
-        for lang in ('zz-ZZ', 'english', 'de-DE-x-y-z', 'sw-TZ', 'iw', 'fr-CA-QC-XX', 'x-klingon', 'en-'):
+        for lang in ('zz-ZZ', 'english', 'de-DE-x-y-z', 'sw-TZ', 'iw', 'fr-CA-QC-XX', 'x-klingon', 'en-', 'no', 'tl', 'xx'):
             refuse(f'lang-bad {lang}', cfg_of(lang=lang), 'INVALID_CONFIG', f'语言「{lang}」内核没有对应语言包，Intl 会回落到本机区域')
+        # 文字子标签、三段、变体：内核不按主语言处理，Intl 回落到本机区域（内核实测：de-CH-1996、ca-ES-valencia、zh-Hant-TW 等）
+        for lang in ('zh-Hant-TW', 'sr-Latn-RS', 'de-CH-1996', 'ca-ES-valencia', 'de-DE-x1', 'en-US-POSIX', 'zh-Hant', 'zh-hant',
+                     'en-Latn-US', 'sr-latn', 'en-POSIX', 'de-1996', 'en-12'):
+            refuse(f'lang-form {lang}', cfg_of(lang=lang), 'INVALID_CONFIG',
+                   f'语言「{lang}」内核不按主语言处理这种写法，会回落到本机区域，请写成“语言-地区”，例如 zh-TW')
+        # 大小写不规范：网页会原样看到（EN-us → navigator.language 'EN-us'）
+        for lang, fixed in (('EN-us', 'en-US'), ('en-us', 'en-US'), ('ZH-cn', 'zh-CN'), ('eN', 'en'), ('De', 'de'),
+                            ('PT-br', 'pt-BR'), ('de-de', 'de-DE')):
+            refuse(f'lang-case {lang}', cfg_of(lang=lang), 'INVALID_CONFIG', f'语言「{lang}」大小写不规范（正确写法：{fixed}）')
+        refuse('lang-zh', cfg_of(lang='zh'), 'INVALID_CONFIG', '语言「zh」要写明地区：请写成 zh-CN 或 zh-TW')
         refuse('lang-charset', cfg_of(lang='en_US'), 'INVALID_CONFIG', '时区或语言无效')
         refuse('lang-engine', cfg_of(lang='ja-JP', engine='chromium'), 'INVALID_CONFIG', '语言「ja-JP」内核没有对应语言包')
         good('lang-engine-ok', cfg_of(lang='en-GB', engine='chromium'), 'chromium')
@@ -1022,6 +1143,11 @@ def new_fields_check(repair_canvas):
         good('lp-empty', cfg_of(localProxy=''), net=net())
         good('lp-legacy', cfg_of(proxy='http://legacy.invalid:9000'))
         good('lp-shared', cfg_of(localProxy=socks), procs=[other, outside, third, renderer])
+        # 共用出口按 127.0.0.1:端口 比较，不分 http / socks5（混合端口两种都收）；端口要整段相同
+        other_http = f'"{privacy_dir / "chrome.exe"}" --fingerprint=2 --user-data-dir="{root / "profiles/Other2/data"}" ' \
+                     f'--proxy-server={http} --load-extension="{root / "extensions/claude-privacy"}"'
+        longer = f'"{privacy_dir / "chrome.exe"}" --user-data-dir="{root / "profiles/Longer/data"}" --proxy-server=socks5://127.0.0.1:{port}0'
+        good('lp-shared-scheme', cfg_of(localProxy=socks), procs=[other_http, longer])
         good('lp-require', cfg_of(localProxy=socks, requireProxy=True), net=net())
         refuse('lp-down', cfg_of(localProxy=f'socks5://127.0.0.1:{closed}'), 'PROXY_DOWN',
                f'本机代理端口 {closed} 没有在监听：失效即断网，不会改走系统代理')
@@ -1032,25 +1158,57 @@ def new_fields_check(repair_canvas):
                                    'http://127.0.0.1', 'http://[::1]:7890', 'http://127.0.0.2:7890', ['http://127.0.0.1:7890'],
                                    7890, True)):
             refuse(f'lp-bad {i}', cfg_of(localProxy=value), 'INVALID_CONFIG', 'localProxy 无效')
-        # requireProxy：没有本机代理时，只有系统代理、或接管了外网路由且 IPv6 不绕过的 TUN 才算有代理。
-        # 只有 PAC 不算（脚本可能返回 DIRECT）；Tailscale 这类不接管外网路由的 TUN 不算；IPv6 绕过 TUN 不算。
-        refuse('rp-none', cfg_of(requireProxy=True), 'NO_PROXY', '没有检测到系统代理、PAC 或 TUN，按设置不打开', net=net())
+        # requireProxy（约定 A，Get-FpDirectRisk）：没有本机代理时，系统代理要也管 HTTPS、没有 PAC、例外列表不是 *，
+        # 或者 TUN 接管了外网路由且 IPv6 不绕过它，才算有代理。拒绝文字逐字核对（exact）。
+        exact = {}
+
+        def refuse_net(cid, network, *reasons):
+            refuse(cid, cfg_of(requireProxy=True), 'NO_PROXY', blocked(*reasons), net=network)
+            exact[cid] = blocked(*reasons)
+        refuse_net('rp-none', net(), RISK['R7'])
         good('rp-system', cfg_of(requireProxy=True), net=net(system=True))
         good('rp-system-v6', cfg_of(requireProxy=True), net=net(system=True, tuns=['Clash'], ipv6=['WLAN']))
-        refuse('rp-pac', cfg_of(requireProxy=True), 'NO_PROXY', '只检测到 PAC 自动代理，按设置不打开', 'DIRECT', net=net(pac=True))
+        refuse_net('rp-pac', net(pac=True), RISK['R2'].format(PAC_URL))
         good('rp-tun', cfg_of(requireProxy=True), net=net(tuns=['Wintun Userspace Tunnel']))
         good('rp-tun-pac', cfg_of(requireProxy=True), net=net(pac=True, tuns=['Mihomo']))
-        refuse('rp-tun-noroute', cfg_of(requireProxy=True), 'NO_PROXY', '检测到 TUN 网卡 Tailscale，但访问外网的路由不经过它',
-               net=net(tuns=['Tailscale'], tun_route=False))
-        refuse('rp-tun-pac-noroute', cfg_of(requireProxy=True), 'NO_PROXY', '检测到 TUN 网卡 ZeroTier One',
-               net=net(pac=True, tuns=['ZeroTier One'], tun_route=False))
-        refuse('rp-tun-v6', cfg_of(requireProxy=True), 'NO_PROXY', 'IPv6 默认路由走网卡 WLAN，没有经过 TUN，按设置不打开',
-               net=net(tuns=['Clash'], ipv6=['WLAN']))
-        # 旧的网络摘要（没有 TunRoute）：TUN 当作没有接管
-        refuse('rp-tun-unknown', cfg_of(requireProxy=True), 'NO_PROXY', '检测到 TUN 网卡 Wintun',
-               net={k: v for k, v in net(tuns=['Wintun']).items() if k != 'TunRoute'})
+        refuse_net('rp-tun-noroute', net(tuns=['Tailscale'], tun_route=False), RISK['R5'].format('Tailscale'))
+        refuse_net('rp-tun-pac-noroute', net(pac=True, tuns=['ZeroTier One'], tun_route=False),
+                   RISK['R5'].format('ZeroTier One'), RISK['R2'].format(PAC_URL))
+        refuse_net('rp-tun-v6', net(tuns=['Clash'], ipv6=['WLAN']), RISK['R6'].format('WLAN'))
+        refuse_net('rp-tun-v6-two', net(tuns=['Clash', 'Wintun'], ipv6=['WLAN', 'Ethernet']), RISK['R6'].format('WLAN, Ethernet'))
+        # 系统代理和 PAC 同时设：Chromium 优先按 PAC 脚本决定，系统代理不算（launcher-1）
+        refuse_net('rp-system-pac', net(system=True, pac=True), RISK['R1'].format(PAC_URL))
+        refuse_net('rp-system-pac-tun-noroute', net(system=True, pac=True, tuns=['Tailscale'], tun_route=False),
+                   RISK['R1'].format(PAC_URL), RISK['R5'].format('Tailscale'))
+        good('rp-system-pac-tun', cfg_of(requireProxy=True), net=net(system=True, pac=True, tuns=['Clash']))
+        # 按协议写的系统代理：没有 https= 或 socks= 时 HTTPS 直连；socks= 是回落，算数
+        refuse_net('rp-http-only', net(system=True, server='http=127.0.0.1:7890'), RISK['R3'].format('http=127.0.0.1:7890'))
+        refuse_net('rp-ftp-only', net(system=True, server='ftp=127.0.0.1:7890'), RISK['R3'].format('ftp=127.0.0.1:7890'))
+        refuse_net('rp-socks5-key', net(system=True, server='http=127.0.0.1:7890;socks5=127.0.0.1:7891'),
+                   RISK['R3'].format('http=127.0.0.1:7890;socks5=127.0.0.1:7891'))
+        good('rp-http-socks', cfg_of(requireProxy=True), net=net(system=True, server='http=127.0.0.1:7890;socks=127.0.0.1:7891'))
+        good('rp-http-https', cfg_of(requireProxy=True), net=net(system=True, server='http=127.0.0.1:7890;https=127.0.0.1:7890'))
+        good('rp-https-spaced', cfg_of(requireProxy=True), net=net(system=True, server='ftp=127.0.0.1:1; HTTPS = 127.0.0.1:7890'))
+        good('rp-http-only-tun', cfg_of(requireProxy=True), net=net(system=True, server='http=127.0.0.1:7890', tuns=['Clash']))
+        # 例外列表里有单独一个 *：所有网站都不走代理
+        refuse_net('rp-bypass-all', net(system=True, override='<local>; * ;10.*'), RISK['R4'])
+        good('rp-bypass-local', cfg_of(requireProxy=True), net=net(system=True, override='<local>;*.local;127.*;<-loopback>'))
+        # TUN：查路由出错时写明原因；有能用的系统代理时 TUN 不接管也能打开
+        refuse_net('rp-route-error', net(tuns=['Clash'], route_error='Find-NetRoute 不可用'),
+                   RISK['R5b'].format('Clash', 'Find-NetRoute 不可用'))
+        good('rp-system-tun-noroute', cfg_of(requireProxy=True), net=net(system=True, tuns=['Tailscale'], tun_route=False))
+        # 旧的或不完整的网络摘要（缺 TunRoute / ProxyHttps / ProxyBypassAll）：无法确认，拒绝
+        for key in ('TunRoute', 'ProxyHttps', 'ProxyBypassAll'):
+            refuse_net(f'rp-missing {key}', {k: v for k, v in net(system=True, tuns=['Wintun']).items() if k != key}, RISK['R8'])
         good('rp-false', cfg_of(requireProxy=False), net=net())
         good('rp-false-pac', cfg_of(requireProxy=False), net=net(pac=True))
+        # 一般提醒（没设 requireProxy）：同一套原因，去掉 IPv6（它有单独一条提醒）
+        for cid, network in (('w-none', net()), ('w-pac', net(pac=True)), ('w-tun-noroute', net(tuns=['Tailscale'], tun_route=False)),
+                             ('w-tun-v6', net(tuns=['Clash'], ipv6=['WLAN'])), ('w-system', net(system=True)),
+                             ('w-system-pac', net(system=True, pac=True)), ('w-http-only', net(system=True, server='http=127.0.0.1:7890')),
+                             ('w-socks', net(system=True, server='socks=127.0.0.1:7891')), ('w-tun', net(tuns=['Clash'])),
+                             ('w-route-error', net(tuns=['Clash'], route_error='查询路由表出错：模拟'))):
+            good(cid, cfg_of(), net=network)
         for i, value in enumerate(('true', 1, 0, [True])):
             refuse(f'rp-bad {i}', cfg_of(requireProxy=value), 'INVALID_CONFIG', 'requireProxy 无效')
         # FP-06 固定内核：不存在不回退；id 区分大小写
@@ -1076,6 +1234,18 @@ def new_fields_check(repair_canvas):
         cases.append(case('new-linux', name='New Linux', params={'Platform': 'Linux'}))
         cases.append(case('new-bad-tz', name='Never', params={'Timezone': 'America/NewYork'}))
         cases.append(case('new-bad-lang', name='Never Lang', params={'Lang': 'zz-ZZ'}))
+        # 命令行 -Platform macos / linux 打开真实显卡的已有环境：显卡改为按种子档案，和平台一起保存（launcher-10）
+        platform_cases = {'plat-mac': (cfg_of(gpu='real'), 'macos'), 'plat-linux': (cfg_of(gpu='real'), 'Linux'),
+                          'plat-mac-seed': (cfg_of(gpu='seed'), 'macos'), 'plat-mac-nogpu': (cfg_of(), 'macos'),
+                          'plat-win-real': (cfg_of(gpu='real', platform='linux'), 'windows')}
+        for cid, (cfg, platform) in platform_cases.items():
+            cases.append(case(cid, config=cfg, params={'Platform': platform}))
+        # fingerprint.json 语法错误：报错只带位置，不带原文（旧 proxy 里可能有账号密码）
+        leak = '{"seed": 31337, "timezone": "UTC", "proxy": "http://alice:S3CRET-PW@203.0.113.7:8080" "lang": "en-US"}'
+        bare = '{"seed": 31337, "proxy": http://alice:S3CRET-PW@203.0.113.7:8080}'
+        for cid, text in (('json-leak', leak), ('json-bare', bare)):
+            cases.append(case(cid, config=text))
+            cases.append(case(f'{cid}-plan', op='plan', config=text))
         # Get-FpLaunchPlan：Expected 与契约一致；只读，不连端口
         plans = {'exp-real': (cfg_of(gpu='real', fullVersion='engine'), 'chromium-privacy-150'),
                  'exp-seed': (cfg_of(gpu='seed'), 'chromium-privacy-150'),
@@ -1119,11 +1289,61 @@ def new_fields_check(repair_canvas):
                          "ids = [string[]]$FpEngineIds; chrome = $Chrome; natural = $NaturalMode; label = $EngineLabel; "
                          "spoofing = $DisableSpoofing; repaired = $CanvasRepaired }",
             'ev-engine-bad-id': "Get-FpEngineCheck 'nope'",
-            # 本机实际的网络摘要（只读）：有 TunRoute 字段，与 TUN 网卡一致；requireProxy 的判定直接用它
-            'ev-net': "$n = Get-FpNetworkSummary; @{ keys = [string[]]@($n.PSObject.Properties.Name); route = $n.TunRoute; "
-                      "tuns = [string[]]@($n.TunAdapters); block = Get-FpRequireProxyBlock $n }",
+            # 本机实际的网络摘要（只读）：字段齐全、类型对；TunRoute / TunRouteError 来自 Get-FpTunRoute，requireProxy 的判定直接用它
+            'ev-net': "$n = Get-FpNetworkSummary; $again = Get-FpTunRoute $n.TunAdapters; "
+                      "@{ keys = [string[]]@($n.PSObject.Properties.Name); route = $n.TunRoute; routeError = $n.TunRouteError; "
+                      "again = $again.Routed; againError = $again.Error; system = $n.SystemProxy; https = $n.ProxyHttps; "
+                      "httpsWant = [bool]($n.SystemProxy -and (Test-FpProxyHttps $n.ProxyServer)); bypass = $n.ProxyBypassAll; "
+                      "auto = $n.AutoDetect; tuns = [string[]]@($n.TunAdapters); block = Get-FpRequireProxyBlock $n; "
+                      "risk = [string[]]@(Get-FpDirectRisk $n) }",
             'ev-resolve-invalid': "Resolve-FpEngine ([pscustomobject]@{ engine = 'Chromium' })",
+            # 系统代理是否也管 HTTPS、例外列表是不是 *、自动检测设置（只显示）
+            'ev-proxy-flags': "@{ https = [bool[]]@(foreach ($s in " + ps_list(HTTPS_CASES) + ") { Test-FpProxyHttps $s }); "
+                              "bypass = [bool[]]@(foreach ($o in " + ps_list(BYPASS_CASES) + ") { Test-FpProxyBypassAll $o }); "
+                              "autoOn = Get-FpAutoDetect ([byte[]]@(70, 0, 0, 0, 5, 0, 0, 0, 9)); "
+                              "autoOff = Get-FpAutoDetect ([byte[]]@(70, 0, 0, 0, 5, 0, 0, 0, 3)); "
+                              "autoShort = Get-FpAutoDetect ([byte[]]@(70, 0, 0)); autoNull = Get-FpAutoDetect $null; "
+                              "autoText = Get-FpAutoDetect 'x' }",
+            'ev-risk-shapes': "@{ nul = [string[]]@(Get-FpDirectRisk $null); hash = [string[]]@(Get-FpDirectRisk @{ ProxyHttps = $true }); "
+                              "blockNull = Get-FpRequireProxyBlock $null }",
+            # 本机摘要的 TunRoute / TunRouteError 取自 Get-FpTunRoute：假路由都不走 TUN、或查询出错时（本机有 TUN 网卡才看得出）
+            'ev-net-wiring': "function Find-NetRoute { [CmdletBinding()] param([string]$RemoteIPAddress) "
+                             "[pscustomobject]@{ InterfaceAlias = 'Fp Test NIC' } }; $a = Get-FpNetworkSummary; "
+                             "function Find-NetRoute { [CmdletBinding()] param([string]$RemoteIPAddress) throw '模拟' }; "
+                             "$b = Get-FpNetworkSummary; @{ tuns = [string[]]@($a.TunAdapters); aRoute = $a.TunRoute; "
+                             "aError = $a.TunRouteError; bRoute = $b.TunRoute; bError = $b.TunRouteError }",
         }
+        # Get-FpTunRoute：测试在自己的作用域里定义假的 Find-NetRoute（函数优先于 cmdlet），记下查过的地址
+        record = "$global:fpRouteAsked = New-Object System.Collections.ArrayList; "
+
+        def fake_route(alias):
+            return ("function Find-NetRoute { [CmdletBinding()] param([string]$RemoteIPAddress) "
+                    "[void]$global:fpRouteAsked.Add($RemoteIPAddress); $alias = " + alias + "; if ($alias) { "
+                    "[pscustomobject]@{ InterfaceAlias = $alias; IPAddress = '198.18.0.1' }; "
+                    "[pscustomobject]@{ InterfaceAlias = $alias; DestinationPrefix = '0.0.0.0/1' } } }; ")
+
+        def route_eval(setup, tuns="@('Clash')"):
+            return (record + setup + f"$r = Get-FpTunRoute {tuns}; "
+                    "@{ routed = $r.Routed; error = $r.Error; asked = [string[]]$global:fpRouteAsked.ToArray() }")
+        routes = {
+            'rt-all': (route_eval(fake_route("'Clash'")), True, ''),
+            'rt-two-tuns': (route_eval(fake_route("'Clash'"), "@('Tailscale', 'Clash')"), True, ''),
+            # Tailscale / ZeroTier：只接管组网流量，外网走 WLAN
+            'rt-none-routed': (route_eval(fake_route("'WLAN'"), "@('Tailscale')"), False, ''),
+            # 只有一个地址走物理网卡也不算（分流 VPN）；1.1.1.1 这类 DNS 地址单独进隧道不算
+            'rt-partial': (route_eval(fake_route("$(if ($RemoteIPAddress -eq '151.101.0.1') { 'WLAN' } else { 'Clash' })")), False, ''),
+            'rt-last': (route_eval(fake_route("$(if ($RemoteIPAddress -eq '172.217.0.1') { 'WLAN' } else { 'Clash' })")), False, ''),
+            'rt-dns-only': (route_eval(fake_route("$(if ($RemoteIPAddress -eq '1.1.1.1') { 'Clash' } else { 'WLAN' })")), False, ''),
+            'rt-no-route': (route_eval(fake_route('$null')), False, ''),
+            'rt-throw': (route_eval("function Find-NetRoute { [CmdletBinding()] param([string]$RemoteIPAddress) "
+                                    "throw \"模拟：路由表读不了`n第二行\" }; "), False, '查询路由表出错：模拟：路由表读不了'),
+            # NetTCPIP 模块不存在：调用时 CommandNotFoundException
+            'rt-missing': (route_eval("Set-Alias -Name Find-NetRoute -Value Fp-Missing-Command; "), False, 'Find-NetRoute 不可用'),
+            'rt-empty': (route_eval(fake_route("'Clash'"), '@()'), False, ''),
+            'rt-null': (route_eval(fake_route("'Clash'"), '$null'), False, ''),
+        }
+        for cid, (code, _, _) in routes.items():
+            evals[cid] = code
         for cid, code in evals.items():
             cases.append(case(cid, op='eval', name=None, code=code))
 
@@ -1158,8 +1378,34 @@ def new_fields_check(repair_canvas):
             check_refused(cid, code, needles)
         for tz in ('America/NewYork', 'Mars/Base', 'GMT'):
             assert '正确写法' not in results[f'tz-bad {tz}']['message']
+        for cid, message in exact.items():
+            assert results[cid]['message'] == message, (cid, results[cid]['message'], message)
         print(f'PASS: {len(ok)} launches with exact arguments and {len(bad)} refusals (no Start-Process, no Preferences, '
               'no state.json, config unchanged) across timezone / lang / gpu / fullVersion / localProxy / requireProxy / engine')
+
+        # 一般提醒：可能直连的原因与 requireProxy 相同（去掉 IPv6，它有单独一条），IPv6 和 socks= 提醒不变
+        def net_warnings(cid):
+            return [w for w in launched[cid][1] if w.startswith(('当前流量可能直连', 'IPv6 默认路由', '系统代理含 socks='))]
+
+        def direct(*reasons):
+            return '当前流量可能直连：' + '；'.join(reasons) + '。'
+        v6_warning = ('IPv6 默认路由走网卡 WLAN（有公网 IPv6），没有经过 TUN：未开系统代理时，支持 IPv6 的网站（含 claude.ai）'
+                      '可能绕过 TUN 直连并看到真实 IPv6。请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6。')
+        expected_warnings = {
+            'w-none': [direct(RISK['R7'])], 'lp-empty': [direct(RISK['R7'])], 'rp-false': [direct(RISK['R7'])],
+            'w-pac': [direct(RISK['R2'].format(PAC_URL))], 'rp-false-pac': [direct(RISK['R2'].format(PAC_URL))],
+            'w-tun-noroute': [direct(RISK['R5'].format('Tailscale'))], 'w-tun-v6': [v6_warning],
+            'w-system': [], 'w-tun': [], 'w-system-pac': [direct(RISK['R1'].format(PAC_URL))],
+            'w-http-only': [direct(RISK['R3'].format('http=127.0.0.1:7890'))],
+            'w-socks': ['系统代理含 socks=（socks=127.0.0.1:7891）：Chromium 按 SOCKS4 使用，HTTPS 和 WebSocket 连接的域名会在本机解析，'
+                        'DNS 可能不经代理。建议只用代理软件的 HTTP / 混合端口。'],
+            'w-route-error': [direct(RISK['R5b'].format('Clash', '查询路由表出错：模拟'))],
+        }
+        for cid, want in expected_warnings.items():
+            assert net_warnings(cid) == want, (cid, net_warnings(cid), want)
+        print('PASS: requireProxy refuses system proxy + PAC, per-protocol proxies without https= / socks=, a bypass list of *, '
+              'an unrouted or unverifiable TUN and incomplete summaries, with the exact contract reasons; the general warning '
+              'gives the same reasons (without IPv6) for profiles without requireProxy')
 
         def warnings(cid):
             return launched[cid][1]
@@ -1185,15 +1431,14 @@ def new_fields_check(repair_canvas):
         assert any(f'CPU 线程数 1024 超过本机的 {CPU} 个' in w for w in warnings('cpu-high')), warnings('cpu-high')
         assert flag(launched['cpu-high'][0], 'fingerprint-hardware-concurrency') == '1024'
         assert not any('超过本机' in w for w in warnings('cpu-host') + warnings('legacy'))
-        for cid in ('lp-socks', 'lp-http-url', 'lp-shared', 'lp-require'):
+        for cid in ('lp-socks', 'lp-http-url', 'lp-shared', 'lp-shared-scheme', 'lp-require'):
             args = launched[cid][0]
             assert len([a for a in args if a.startswith('--proxy')]) == 1 and not any('bypass' in a for a in args), (cid, args)
             assert args[args.index(next(a for a in args if a.startswith('--load-extension='))) - 1].startswith('--proxy-server='), args
             assert not any('系统代理' in w or 'TUN' in w for w in warnings(cid)), (cid, warnings(cid))
         assert launched['lp-http-url'][0][-3:] == ['--', 'https://claude.ai/', 'https://example.invalid/?a=b']
-        assert any('未检测到开启的 Windows 系统代理' in w for w in warnings('lp-empty'))
-        assert any('未检测到开启的 Windows 系统代理' in w for w in warnings('rp-false'))
         assert [w for w in warnings('lp-shared') if '共用出口' in w] == ['与正在运行的「Other」共用出口'], warnings('lp-shared')
+        assert [w for w in warnings('lp-shared-scheme') if '共用出口' in w] == ['与正在运行的「Other2」共用出口'], warnings('lp-shared-scheme')
         assert not any('共用出口' in w for w in warnings('lp-socks'))
         assert '这个环境固定使用原版内核：Canvas 伪装已禁用。' in warnings('eng-chromium')
         assert flag(launched['eng-canvas'][0], 'text-contrast') is None and flag(launched['eng-canvas'][0], 'fingerprint-memory') is None
@@ -1223,6 +1468,28 @@ def new_fields_check(repair_canvas):
             assert not r['dir'] and r['launches'] == 0, ('a refused new environment left a directory', r)
         print('PASS: new environments store gpu (not for macOS / Linux) and fullVersion: engine; a refused new environment leaves no directory')
 
+        # -Platform macos / linux：真实显卡改为按种子档案并保存，提醒一次；其他组合照旧
+        notice = '显卡改为按种子档案：macOS / Linux 不能用真实显卡'
+        for cid, (cfg, platform) in platform_cases.items():
+            r = results[cid]
+            assert r['ok'] and r['launches'] == 1, (cid, r)
+            saved = json.loads(r['config'])
+            switched = cfg.get('gpu') == 'real' and platform.lower() != 'windows'
+            assert saved == {**cfg, 'platform': platform.lower(), **({'gpu': 'seed'} if switched else {})}, (cid, saved)
+            assert r['warnings'].count(notice) == (1 if switched else 0), (cid, r['warnings'])
+            assert r['launch']['Arguments'] == launch_args(root, 'N', saved, 'chromium-privacy-150'), (cid, r['launch'])
+        # fingerprint.json 语法错误：INVALID_CONFIG，消息只带位置（取得到时），不带原文；不启动、不改文件
+        for cid, text in (('json-leak', leak), ('json-bare', bare)):
+            for key in (cid, f'{cid}-plan'):
+                r = results[key]
+                assert not r['ok'] and r['code'] == 'INVALID_CONFIG' and r['launches'] == 0 and not r['prefs'], (key, r)
+                assert r['config'] == text and not any(s in r['message'] for s in ('S3CRET', 'alice', '203.0.113.7', 'http')), (key, r)
+        assert re.fullmatch(r'环境「N」的 fingerprint\.json 不是有效的 JSON（第 \d+ 个字符附近），请手动修复',
+                            results['json-leak']['message']), results['json-leak']['message']
+        assert results['json-bare']['message'] == '环境「N」的 fingerprint.json 不是有效的 JSON，请手动修复', results['json-bare']
+        print('PASS: -Platform macos / linux switches a real GPU to the seed profile, saves it with the platform and says so; '
+              'a fingerprint.json with a syntax error is refused with its position only, never its content')
+
         # Expected（契约第 4 节）
         for cid, (cfg, engine) in plans.items():
             r = results[cid]
@@ -1250,7 +1517,7 @@ def new_fields_check(repair_canvas):
             return results[cid]['value']
         assert value('ev-zones')['v'] == (SOURCE / 'data/timezones.txt').read_text('utf-8').split('\n')[:-1]
         locales = value('ev-locales')
-        assert locales['v'] == sorted(LOCALES + ['sw-KE']) and locales['none'] == [] and locales['empty'] == [], locales
+        assert locales['v'] == sorted(LOCALES + ['sw-KE', 'sr-Latn']) and locales['none'] == [] and locales['empty'] == [], locales
         assert 'ja' not in locales['chromium'] and 'en-US' in locales['chromium']
         tz = value('ev-tz')
         assert tz['ok'] == '' and tz['utc'] == '', tz
@@ -1282,13 +1549,36 @@ def new_fields_check(repair_canvas):
         assert engine['spoofing'] == '' and engine['label'].startswith('150 隐私内核'), engine
         assert results['ev-engine-bad-id']['code'] == 'INVALID_CONFIG'
         real_net = value('ev-net')
-        assert real_net['keys'] == ['SystemProxy', 'ProxyServer', 'Pac', 'PacUrl', 'TunAdapters', 'TunRoute', 'HasProxyOrTun',
-                                    'Ipv6Bypass', 'Ipv6Nics', 'Socks', 'SocksHttps'], real_net
+        assert real_net['keys'] == NET_KEYS, real_net
         assert isinstance(real_net['route'], bool) and (real_net['tuns'] or not real_net['route']), real_net
-        assert isinstance(real_net['block'], str), real_net
+        assert isinstance(real_net['routeError'], str) and (real_net['route'], real_net['routeError']) == \
+            (real_net['again'], real_net['againError']), real_net
+        assert isinstance(real_net['https'], bool) and real_net['https'] == real_net['httpsWant'], real_net
+        assert isinstance(real_net['bypass'], bool) and (real_net['system'] or not real_net['bypass']), real_net
+        assert real_net['auto'] is None or isinstance(real_net['auto'], bool), real_net
+        assert real_net['block'] == (blocked(*real_net['risk']) if real_net['risk'] else ''), real_net
+        wiring = value('ev-net-wiring')
+        assert (wiring['aRoute'], wiring['aError'], wiring['bRoute']) == (False, '', False), wiring
+        assert wiring['bError'] == ('查询路由表出错：模拟' if wiring['tuns'] else ''), wiring
         assert results['ev-resolve-invalid']['code'] == 'INVALID_CONFIG' and 'engine 无效' in results['ev-resolve-invalid']['message']
+        # Get-FpTunRoute：4 个地址的出口网卡全是 TUN 才算接管；查不了时写明原因
+        for cid, (_, routed, error) in routes.items():
+            got = value(cid)
+            assert got['routed'] is routed and got['error'] == error, (cid, got)
+        for cid in ('rt-all', 'rt-two-tuns', 'rt-last'):
+            assert value(cid)['asked'] == ROUTE_PROBES, (cid, value(cid))
+        assert value('rt-dns-only')['asked'] == ROUTE_PROBES[:1] and value('rt-empty')['asked'] == value('rt-null')['asked'] == []
+        flags = value('ev-proxy-flags')
+        assert flags['https'] == [want for _, want in HTTPS_CASES], flags
+        assert flags['bypass'] == [want for _, want in BYPASS_CASES], flags
+        assert (flags['autoOn'], flags['autoOff'], flags['autoShort'], flags['autoNull'], flags['autoText']) == (True, False, None, None, None)
+        # 测试里合成网络摘要用的 Python 复刻与 Test-FpProxyHttps 一致
+        assert [covers_https(v) for v, _ in HTTPS_CASES] == flags['https']
+        assert value('ev-risk-shapes') == {'nul': [RISK['R8']], 'hash': [RISK['R8']], 'blockNull': blocked(RISK['R8'])}, value('ev-risk-shapes')
         print('PASS: Get-FpTimezones / Test-FpTimezone / Get-FpLocales / Test-FpLang / Get-FpGpuProfile / Test-FpLocalPort / '
               'Get-FpEngineVersion / Get-FpEngineCheck / Resolve-FpEngine return the documented values; script-level $Chrome etc. kept')
+        print('PASS: Get-FpTunRoute needs all four probe addresses on the TUN (not 1.1.1.1), reports a failing or missing '
+              'Find-NetRoute; Test-FpProxyHttps / Test-FpProxyBypassAll / Get-FpAutoDetect; the real summary has every field')
 
         # 显卡档案只给自检页算 WebGL 预期值：缺了或读不了时，没有 gpu 字段的旧环境照常启动（参数逐字节不变），
         # Expected.webgl 为 null，只多一条提醒；Linux、真实显卡用不到它，不提醒
@@ -1333,6 +1623,17 @@ def new_fields_check(repair_canvas):
         code, output, launch = cli(root, 'CLI Mac', {'Platform': 'macos'})
         cli_mac = json.loads((root / 'profiles/CLI Mac/fingerprint.json').read_text('utf-8'))
         assert code == 0 and 'gpu' not in cli_mac and cli_mac['fullVersion'] == 'engine', (output, cli_mac)
+        # 已有的真实显卡环境改成 macOS：不再报 INVALID_CONFIG，显卡改为按种子档案一起保存，并提醒
+        code, output, launch = cli(root, 'CLI New', {'Platform': 'macos'}, extra_env={'TEST_NET': json.dumps(net(system=True))})
+        cli_new_mac = json.loads((root / 'profiles/CLI New/fingerprint.json').read_text('utf-8'))
+        assert code == 0 and launch and cli_new_mac == {**cli_new, 'platform': 'macos', 'gpu': 'seed'}, (output, cli_new_mac)
+        assert '显卡改为按种子档案：macOS / Linux 不能用真实显卡' in output, output
+        assert launch['Arguments'] == launch_args(root, 'CLI New', cli_new_mac, 'chromium-privacy-150')
+        # 语法错误的 fingerprint.json：命令行报错只带位置，不带原文
+        (root / 'profiles/N/fingerprint.json').write_text(leak, encoding='utf-8')
+        code, output, launch = cli(root, 'N')
+        assert code != 0 and launch is None and '环境「N」的 fingerprint.json 不是有效的 JSON（第 ' in output, output
+        assert 'S3CRET' not in output and 'alice' not in output, output
         (root / 'profiles/N/fingerprint.json').write_text(json.dumps(cfg_of(localProxy=socks)), encoding='utf-8')
         code, output, launch = cli(root, 'N')
         assert code == 0 and launch and f'网络走本机代理 {socks}（失效即断网）' in output, output
@@ -1344,13 +1645,15 @@ def new_fields_check(repair_canvas):
         assert code == 0 and launch and f'--proxy-server=http://127.0.0.1:{closed}' in launch['Arguments'], output
         (root / 'profiles/N/fingerprint.json').write_text(json.dumps(cfg_of(requireProxy=True)), encoding='utf-8')
         code, output, launch = cli(root, 'N', extra_env={'TEST_NET': json.dumps(net())})
-        assert code != 0 and launch is None and '没有检测到系统代理、PAC 或 TUN，按设置不打开' in output, output
+        assert code != 0 and launch is None and blocked(RISK['R7']) in output, output
         code, output, launch = cli(root, 'N', extra_env={'TEST_NET': json.dumps(net(tuns=['wintun']))})
         assert code == 0 and launch, output
         code, output, launch = cli(root, 'N', extra_env={'TEST_NET': json.dumps(net(pac=True))})
-        assert code != 0 and launch is None and '只检测到 PAC 自动代理，按设置不打开' in output, output
+        assert code != 0 and launch is None and blocked(RISK['R2'].format(PAC_URL)) in output, output
         code, output, launch = cli(root, 'N', extra_env={'TEST_NET': json.dumps(net(tuns=['Tailscale'], tun_route=False))})
-        assert code != 0 and launch is None and '访问外网的路由不经过它' in output, output
+        assert code != 0 and launch is None and blocked(RISK['R5'].format('Tailscale')) in output, output
+        code, output, launch = cli(root, 'N', extra_env={'TEST_NET': json.dumps(net(system=True, pac=True))})
+        assert code != 0 and launch is None and blocked(RISK['R1'].format(PAC_URL)) in output, output
         timezones = root / 'data/timezones.txt'
         timezones.rename(root / 'data/timezones.moved')
         code, output, launch = cli(root, 'N')
@@ -1400,10 +1703,15 @@ def new_fields_check(repair_canvas):
         manifest_file = privacy_dir / 'fp-engine.json'
         good_manifest = manifest_file.read_text('utf-8')
         size = (privacy_dir / 'chrome.dll').stat().st_size
+        # 配方也要与目录对应（约定 E）：同一版本各配方的 chrome.dll 大小相同，只比大小分不出隐私内核目录里放的是 Canvas 内核
         variants = {'id': json.dumps({**built, 'id': 'chromium-canvas-fixed-150'}),
                     'size': json.dumps({**built, 'chromeDllSize': size + 1}),
                     'size-text': json.dumps({**built, 'chromeDllSize': str(size)}),
-                    'garbage': '{not json', 'empty': '', 'list': '[]'}
+                    'garbage': '{not json', 'empty': '', 'list': '[]',
+                    'recipe': json.dumps({**built, 'recipe': 'canvas'}), 'recipe-case': json.dumps({**built, 'recipe': 'Privacy'}),
+                    'recipe-custom': json.dumps({**built, 'recipe': 'custom:canvas+cjk-font-filter+system-font-names'}),
+                    'recipe-missing': json.dumps({k: v for k, v in built.items() if k != 'recipe'}),
+                    'recipe-number': json.dumps({**built, 'recipe': 1})}
         for label, text in variants.items():
             manifest_file.write_text(text, encoding='utf-8')
             cases, ok, bad = [], {}, {}
@@ -1416,9 +1724,110 @@ def new_fields_check(repair_canvas):
         (privacy_dir / 'chrome.dll').unlink()
         results = probe(root, [case('m-nodll', op='eval', name=None, code="Get-FpEngineCheck 'chromium-privacy-150'")])
         assert results['m-nodll']['value'] == 'mismatch', results['m-nodll']
+        # 另外两个补丁内核目录：配方对应就是 ok，Canvas + 字体目录里放了隐私配方的清单就是 mismatch
+        for directory, engine_id, recipe in ((canvas_dir, 'chromium-canvas-fixed-150', 'canvas'),
+                                             (font_dir, 'chromium-canvas-font-fixed-150', 'privacy')):
+            (directory / 'fp-engine.json').write_text(json.dumps({**built, 'id': engine_id, 'recipe': recipe,
+                                                                  'chromeDllSize': (directory / 'chrome.dll').stat().st_size}),
+                                                      encoding='utf-8')
+        results = probe(root, [case('m-others', op='eval', name=None, code=(
+            "@{ canvas = Get-FpEngineCheck 'chromium-canvas-fixed-150'; font = Get-FpEngineCheck 'chromium-canvas-font-fixed-150' }"))])
+        assert results['m-others']['value'] == {'canvas': 'ok', 'font': 'mismatch'}, results['m-others']
+        for directory in (canvas_dir, font_dir):
+            (directory / 'fp-engine.json').unlink()
         listener.close()
         print('PASS: engine version from the unique <version>.manifest or chrome.exe ProductVersion, refusal without a version, '
-              'ENGINE_MISSING without fallback, builder manifest accepted, ENGINE_MISMATCH for wrong id / size / unreadable manifest')
+              'ENGINE_MISSING without fallback, builder manifest accepted, ENGINE_MISMATCH for wrong id / recipe / size / '
+              'unreadable manifest')
+
+
+def menu_check():
+    """交互菜单：菜单头按 Get-FpDirectRisk 显示网络；选好环境、真正启动前重新取网络摘要再判定 requireProxy；
+    [E] 只改大小写也会保存，固定的内核不存在时改语言给出提示、不中断；配置损坏时报出环境名，不带原文。"""
+    with tempfile.TemporaryDirectory(prefix='fp-menu-test-') as directory:
+        root = Path(directory).resolve()
+        make_engine(root, 'chromium-privacy-150')
+        shutil.copy2(SOURCE / 'fp.ps1', root / 'fp.ps1')
+        shutil.copytree(SOURCE / 'extensions', root / 'extensions')
+        shutil.copytree(SOURCE / 'data', root / 'data')
+        install_wrapper(root)
+        profiles = root / 'profiles'
+
+        def write(name, cfg):
+            (profiles / name).mkdir(parents=True, exist_ok=True)
+            text = cfg if isinstance(cfg, str) else json.dumps(cfg)
+            (profiles / name / 'fingerprint.json').write_text(text, encoding='utf-8')
+            return (profiles / name / 'fingerprint.json').read_bytes()
+
+        def config(name):
+            return json.loads((profiles / name / 'fingerprint.json').read_text('utf-8-sig'))
+
+        def menu(answers, network, after=None):
+            (root / 'answers.json').write_text(json.dumps(answers), encoding='utf-8')
+            result_file = root / 'result.json'
+            if result_file.exists():
+                result_file.unlink()
+            env = os.environ | {'TEST_ROOT': str(root), 'TEST_RESULT': str(result_file), 'TEST_ANSWERS': str(root / 'answers.json'),
+                                'TEST_NAME': '', 'TEST_RUNNING': '0', 'TEST_SEED': '', 'TEST_PROCS': '', 'TEST_PARAMS': '',
+                                'TEST_NET': json.dumps(network), 'TEST_NET_AFTER': json.dumps(after) if after else ''}
+            result = powershell(root / 'wrapper.ps1', env=env)
+            output = (result.stdout + result.stderr).decode('oem', errors='replace')
+            launch = json.loads(result_file.read_text('utf-8-sig')) if result_file.exists() else None
+            return result.returncode, output, launch
+
+        write('A Need Proxy', cfg_of(requireProxy=True))
+        # 菜单头：可能直连时显示第一条原因；有保护时显示起作用的 TUN 或系统代理（不再因为有 TUN 或 PAC 就显示正常）
+        # （⚠ 在 OEM 代码页里输出成 ?，只比对原因文字）
+        heads = ((net(tuns=['Tailscale'], tun_route=False), f' {RISK["R5"].format("Tailscale")}）'),
+                 (net(pac=True), f' {RISK["R2"].format(PAC_URL)}）'),
+                 (net(system=True, pac=True), f' {RISK["R1"].format(PAC_URL)}）'),
+                 (net(system=True, server='http=127.0.0.1:7890'), f' {RISK["R3"].format("http=127.0.0.1:7890")}）'),
+                 (net(), f' {RISK["R7"]}）'), (net(tuns=['Clash'], ipv6=['WLAN']), f' {RISK["R6"].format("WLAN")}）'),
+                 (net(system=True), '（已检测到系统代理：127.0.0.1:7890）'), (net(tuns=['Clash']), '（已检测到 TUN：Clash）'),
+                 (net(system=True, tuns=['Tailscale'], tun_route=False), '（已检测到系统代理：127.0.0.1:7890）'))
+        for network, want in heads:
+            code, output, launch = menu([''], network)
+            line = next((x for x in output.splitlines() if '网络：跟随系统代理 / TUN（' in x), '')
+            assert code == 0 and launch is None and line.endswith(want), (want, output)
+            assert ('已检测到' in line) == want.startswith('（已检测到'), (want, line)
+        # 停在菜单时关掉了代理：真正启动前重新判定，按设置不打开；反过来打开了代理就能启动
+        code, output, launch = menu(['1'], net(system=True), net())
+        assert code != 0 and launch is None and blocked(RISK['R7']) in output, output
+        code, output, launch = menu(['1'], net(), net(system=True))
+        assert code == 0 and launch, output
+        print('PASS: the menu header shows the first direct-connection reason (or the working proxy / TUN), and the menu '
+              're-reads the network before launching a requireProxy profile')
+
+        # [E]：只改大小写也保存（以前 -ne 不区分大小写，回答“未作任何修改”）
+        write('B Case', cfg_of(timezone='asia/tokyo', lang='EN-us'))
+        code, output, launch = menu(['E', '2', 'Asia/Tokyo', 'en-US', ''], net(system=True))
+        assert code == 0 and launch is None and '已更新环境「B Case」' in output, output
+        assert (config('B Case')['timezone'], config('B Case')['lang']) == ('Asia/Tokyo', 'en-US'), config('B Case')
+        write('B Case', cfg_of(timezone='asia/tokyo'))
+        code, output, launch = menu(['E', '2', '3', '', ''], net(system=True))
+        assert code == 0 and config('B Case')['timezone'] == 'Asia/Tokyo', output
+        before = write('B Case', cfg_of(lang='EN-us'))
+        code, output, launch = menu(['E', '2', '', 'en-us', ''], net(system=True))
+        assert code != 0 and '语言「en-us」大小写不规范（正确写法：en-US）' in output, output
+        assert (profiles / 'B Case/fingerprint.json').read_bytes() == before
+        # 固定的内核不存在：改语言给出提示（不抛未处理的异常），语言不改，同时改的时区照常保存
+        write('C Pinned', cfg_of(engine='chromium-canvas-fixed-150', timezone='UTC'))
+        code, output, launch = menu(['E', '3', 'Asia/Tokyo', 'de-DE', ''], net(system=True))
+        assert code == 0 and launch is None and '出错' not in output, output
+        assert '语言没有修改：固定使用的内核 chromium-canvas-fixed-150 不存在' in output and '图形界面修改内核' in output, output
+        assert (config('C Pinned')['timezone'], config('C Pinned')['lang']) == ('Asia/Tokyo', 'en-US'), config('C Pinned')
+        before = write('C Pinned', cfg_of(engine='chromium-canvas-fixed-150'))
+        code, output, launch = menu(['E', '3', '', 'de-DE', ''], net(system=True))
+        assert code == 0 and '未作任何修改' in output and (profiles / 'C Pinned/fingerprint.json').read_bytes() == before, output
+        print('PASS: [E] saves case-only fixes of the time zone / language and, when the pinned engine is missing, '
+              'skips the language with a readable hint instead of an unhandled error')
+
+        # 配置损坏：菜单报出是哪个环境，不带文件原文（旧 proxy 的账号密码）
+        write('D Broken', '{"seed": 1, "proxy": "http://alice:S3CRET-PW@203.0.113.7:8080" "lang": "en-US"}')
+        code, output, launch = menu([''], net(system=True))
+        assert code != 0 and '环境「D Broken」的 fingerprint.json 不是有效的 JSON（第 ' in output, output
+        assert 'S3CRET' not in output and 'alice' not in output, output
+        print('PASS: a broken fingerprint.json is reported by name in the menu, without its content')
 
 
 # ---------- 已有环境的参数逐字节不变：与改动前的启动器直接对照 ----------
@@ -1501,6 +1910,7 @@ if __name__ == '__main__':
     data_files_check()
     repair = builder_check()
     new_fields_check(repair)
+    menu_check()
     legacy_oracle_check()
     main()
     print('All launcher/installer checks passed. No real browser or user profile was used.')

@@ -18,7 +18,8 @@ Device-Memory 请求头一致；CPU 线程数取常见值。新环境把这些�
 已有环境按种子派生、不改写配置文件。
 
 fingerprint.json 还可以设（缺失时启动参数与以前逐字节相同）：gpu（real 真实显卡 / seed 按种子档案）、
-fullVersion（engine 完整版本号与内核一致 / seed 按种子）、localProxy、requireProxy（没有系统代理、也没有接管外网路由的 TUN 就不打开）、
+fullVersion（engine 完整版本号与内核一致 / seed 按种子）、localProxy、requireProxy（没有也管 HTTPS 的系统代理（设了 PAC 时不算）、
+也没有接管外网路由的 TUN 就不打开，见 Get-FpDirectRisk）、
 engine（固定使用的内核，不存在时不回退）。时区和语言必须是内核认识的值（data\timezones.txt、内核 locales\），
 否则拒绝启动：内核遇到不认识的值会悄悄回落到本机时区 / 区域。每次启动后写 profiles\<名称>\state.json。
 #>
@@ -72,14 +73,15 @@ function New-FpError([string]$Code, [string]$Message) {
 # 隐私内核额外隐藏系统 UI 字体名、非 --lang 语言的语音、语言包 CJK 字体，不再随机隐藏 Windows 自带字体，
 # 并启用“自然模式”：Canvas / 音频 / ClientRects 不加噪，改用每个环境固定的文字渲染 contrast/gamma 产生真实的渲染差异。
 # 没有固定内核（engine 字段）的环境按下面的顺序自动选择（与以前相同）。
+# Recipe：构建清单 fp-engine.json 里应有的配方（tools\repair_canvas.py），原版内核没有清单。
 $FpEngineTable = @(
-    [pscustomobject]@{ Id = 'chromium-privacy-150'; NaturalMode = $true; CanvasRepaired = $true; BaseSpoofing = ''
+    [pscustomobject]@{ Id = 'chromium-privacy-150'; NaturalMode = $true; CanvasRepaired = $true; BaseSpoofing = ''; Recipe = 'privacy'
                        Label = '150 隐私内核（自然模式 + 字体 / 系统字体 / 语音隐藏）' }
-    [pscustomobject]@{ Id = 'chromium-canvas-font-fixed-150'; NaturalMode = $false; CanvasRepaired = $true; BaseSpoofing = ''
+    [pscustomobject]@{ Id = 'chromium-canvas-font-fixed-150'; NaturalMode = $false; CanvasRepaired = $true; BaseSpoofing = ''; Recipe = 'canvas-font'
                        Label = '150 修复内核（Canvas + CJK 字体隐藏）' }
-    [pscustomobject]@{ Id = 'chromium-canvas-fixed-150'; NaturalMode = $false; CanvasRepaired = $true; BaseSpoofing = ''
+    [pscustomobject]@{ Id = 'chromium-canvas-fixed-150'; NaturalMode = $false; CanvasRepaired = $true; BaseSpoofing = ''; Recipe = 'canvas'
                        Label = '150 修复内核（Canvas）' }
-    [pscustomobject]@{ Id = 'chromium'; NaturalMode = $false; CanvasRepaired = $false; BaseSpoofing = 'canvas'
+    [pscustomobject]@{ Id = 'chromium'; NaturalMode = $false; CanvasRepaired = $false; BaseSpoofing = 'canvas'; Recipe = $null
                        Label = '原版内核（Canvas 已禁用）' }
 )
 $FpEngineIds = [string[]]@($FpEngineTable | ForEach-Object { $_.Id })
@@ -132,9 +134,9 @@ function Get-FpEngineVersion([string]$EngineDir) {
 }
 
 function Get-FpEngineCheck($Engine) {
-    # 内核目录里的构建清单 fp-engine.json（tools\repair_canvas.py 写）：'ok' = id 与目录名、chrome.dll 大小都相符；
-    # 'unverified' = 没有清单（旧构建，照常启动）；'mismatch' = 有清单但对不上或读不了（拒绝启动）。不算哈希。
-    # 参数是 Resolve-FpEngine 的结果，也可以直接给内核 id。
+    # 内核目录里的构建清单 fp-engine.json（tools\repair_canvas.py 写）：'ok' = 清单相符（id 与目录名、配方 recipe 与目录、
+    # chrome.dll 大小都对得上）；'unverified' = 没有清单（旧构建，照常启动）；'mismatch' = 有清单但对不上或读不了（拒绝启动）。
+    # 只核对这三项，不核对文件内容：同一版本各配方的 chrome.dll 大小相同。参数是 Resolve-FpEngine 的结果，也可以直接给内核 id。
     if ($Engine -is [string]) {
         if (-not (Get-FpEngineInfo $Engine)) { throw (New-FpError 'INVALID_CONFIG' "没有内核 $Engine") }
         $Engine = [pscustomobject]@{ Id = $Engine; Dir = (Join-Path $Root $Engine) }
@@ -142,9 +144,11 @@ function Get-FpEngineCheck($Engine) {
     $file = Join-Path $Engine.Dir 'fp-engine.json'
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return 'unverified' }
     try {
+        $recipe = (Get-FpEngineInfo $Engine.Id).Recipe
         $manifest = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
         $size = (Get-Item -LiteralPath (Join-Path $Engine.Dir 'chrome.dll') -ErrorAction Stop).Length
         if ($manifest -is [System.Management.Automation.PSCustomObject] -and $manifest.id -is [string] -and $manifest.id -eq $Engine.Id -and
+            $recipe -and $manifest.recipe -is [string] -and $manifest.recipe -ceq $recipe -and
             ($manifest.chromeDllSize -is [int] -or $manifest.chromeDllSize -is [long]) -and [long]$manifest.chromeDllSize -eq $size) { return 'ok' }
     } catch {}
     return 'mismatch'
@@ -174,10 +178,21 @@ foreach ($file in @('timezones.txt')) {
 New-Item -ItemType Directory -Path $ProfilesDir -Force | Out-Null
 
 function Read-Config([string]$dir) {
-    # -LiteralPath：环境名可以含 [ ]，按通配符解析会读到别的环境
+    # -LiteralPath：环境名可以含 [ ]，按通配符解析会读到别的环境。读文件出错照常抛出（消息里只有路径）；
+    # JSON 语法错误抛 INVALID_CONFIG：解析器的报错会附上整段原文（可能含旧 proxy 的账号密码），这里只保留位置。
     $f = Join-Path $dir 'fingerprint.json'
-    if (Test-Path -LiteralPath $f) { return (Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json) }
-    return $null
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    $text = Get-Content -LiteralPath $f -Raw -Encoding UTF8
+    try { return ($text | ConvertFrom-Json) }
+    catch {
+        # 结构错误的消息是“说明 (位置): 原文”：只有末尾正好是原文时才取位置，取不到就不写
+        $message = [string]$_.Exception.Message
+        $suffix = '): ' + $text
+        $at = ''
+        if ($null -ne $text -and $message.EndsWith($suffix, [StringComparison]::Ordinal) -and
+            $message.Substring(0, $message.Length - $suffix.Length) -match '\((\d+)\z') { $at = "（第 $($Matches[1]) 个字符附近）" }
+        throw (New-FpError 'INVALID_CONFIG' "fingerprint.json 不是有效的 JSON$at，请手动修复")
+    }
 }
 
 function Save-Config([string]$dir, $cfg) {
@@ -229,12 +244,62 @@ function Protect-Profile([string]$data) {
     [IO.File]::WriteAllText($file, ($prefs | ConvertTo-Json -Depth 100), (New-Object Text.UTF8Encoding $false))
 }
 
+# 判断 TUN 是否接管外网路由时查的公网地址：分布在不同网段；不用 1.1.1.1 这类常被单独分流进隧道的 DNS 地址，也不用中国大陆地址
+$FpRouteProbeAddresses = @('104.16.0.1', '151.101.0.1', '52.84.0.1', '172.217.0.1')
+
+function Test-FpProxyHttps([string]$Server) {
+    # 系统代理（ProxyServer）是否也管 HTTPS：不含 '=' 是一个代理管所有协议；按协议写时要有键为 https 或 socks 的条目
+    # （键去空白、不分大小写）。Chromium 对没有条目的协议直连，socks= 是回落。
+    if ($Server -notmatch '=') { return $true }
+    foreach ($entry in $Server.Split(';')) {
+        $eq = $entry.IndexOf('=')
+        if ($eq -gt 0 -and $entry.Substring(0, $eq).Trim() -in 'https', 'socks') { return $true }
+    }
+    return $false
+}
+
+function Test-FpProxyBypassAll([string]$Override) {
+    # 系统代理的例外列表（ProxyOverride）按 ';' 拆开、去空白后有一项正好是 *：所有网站都不走代理
+    foreach ($item in $Override.Split(';')) { if ($item.Trim() -ceq '*') { return $true } }
+    return $false
+}
+
+function Get-FpAutoDetect($Settings) {
+    # Windows「自动检测设置」（WPAD）：Connections\DefaultConnectionSettings 第 8 字节的 0x08 位；读不了为 $null。只用于显示。
+    if ($Settings -is [byte[]] -and $Settings.Length -gt 8) { return [bool]($Settings[8] -band 0x08) }
+    return $null
+}
+
+function Get-FpTunRoute($Tuns) {
+    # TUN 网卡是否接管了访问外网的路由（只读：Find-NetRoute 只查路由表，不发包）：$FpRouteProbeAddresses 查到的出口网卡
+    # 全都在 TUN 列表里才算。Tailscale、ZeroTier 这类组网 VPN 常驻却只接管组网流量；分流 VPN 常把个别地址单独路由进隧道。
+    # 返回 { Routed; Error }：Find-NetRoute 不可用或出错时 Routed 为假，Error 写原因。测试可以先定义同名函数替换 Find-NetRoute。
+    $list = @($Tuns | Where-Object { $_ })
+    if ($list.Count -eq 0) { return [pscustomobject]@{ Routed = $false; Error = '' } }
+    try {
+        foreach ($ip in $FpRouteProbeAddresses) {
+            $hop = @(Find-NetRoute -RemoteIPAddress $ip -ErrorAction Stop | Where-Object { $_.InterfaceAlias }) | Select-Object -First 1
+            if (-not $hop -or $list -notcontains $hop.InterfaceAlias) { return [pscustomobject]@{ Routed = $false; Error = '' } }
+        }
+    } catch [System.Management.Automation.CommandNotFoundException] {
+        return [pscustomobject]@{ Routed = $false; Error = 'Find-NetRoute 不可用' }
+    } catch {
+        $why = @("$($_.Exception.Message)" -split '\r?\n' | Where-Object { $_.Trim() }) | Select-Object -First 1
+        if (-not $why) { $why = $_.Exception.GetType().Name }
+        return [pscustomobject]@{ Routed = $false; Error = "查询路由表出错：$($why.Trim())" }
+    }
+    return [pscustomobject]@{ Routed = $true; Error = '' }
+}
+
 function Get-FpNetworkSummary {
-    # 本机网络（只读）：系统代理、PAC、常见 TUN 网卡、IPv6 是否绕过 TUN、系统代理里的 socks=。
+    # 本机网络（只读）：系统代理（是否也管 HTTPS、例外列表是不是 *）、PAC、自动检测设置、常见 TUN 网卡和它是否接管外网路由、
+    # IPv6 是否绕过 TUN、系统代理里的 socks=。只读注册表镜像值 ProxyEnable / ProxyServer / AutoConfigURL / ProxyOverride。
     $hasSysProxy = $false
     $proxyServer = ''
+    $proxyOverride = ''
     $hasPac = $false
     $pacUrl = ''
+    $autoDetect = $null
     $tuns = @()
     try {
         $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Internet Settings')
@@ -243,6 +308,7 @@ function Get-FpNetworkSummary {
                 $pe = $regKey.GetValue('ProxyEnable', 0)
                 $ps = [string]$regKey.GetValue('ProxyServer', '')
                 $pac = [string]$regKey.GetValue('AutoConfigURL', '')
+                $proxyOverride = [string]$regKey.GetValue('ProxyOverride', '')
                 if ($pe -eq 1 -and -not [string]::IsNullOrWhiteSpace($ps)) {
                     $hasSysProxy = $true
                     $proxyServer = $ps
@@ -252,6 +318,12 @@ function Get-FpNetworkSummary {
                     $pacUrl = $pac
                 }
             } finally { $regKey.Close() }
+        }
+    } catch {}
+    try {
+        $connKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections')
+        if ($connKey) {
+            try { $autoDetect = Get-FpAutoDetect $connKey.GetValue('DefaultConnectionSettings', $null) } finally { $connKey.Close() }
         }
     } catch {}
     try {
@@ -265,15 +337,8 @@ function Get-FpNetworkSummary {
             }
         }
     } catch {}
-    # 只读：访问外网的 IPv4 流量实际从哪张网卡出去（Find-NetRoute 只查路由表，不发包）。TUN 网卡只有接管了这条路由才算
-    # 经过 TUN：Tailscale、ZeroTier 这类组网 VPN 常驻，却只接管组网流量。查不到时当作没有接管。
-    $tunRoute = $false
-    if ($tuns.Count -gt 0) {
-        try {
-            $hop = @(Find-NetRoute -RemoteIPAddress '1.1.1.1' -ErrorAction Stop | Where-Object { $_.InterfaceAlias }) | Select-Object -First 1
-            $tunRoute = [bool]($hop -and $tuns -contains $hop.InterfaceAlias)
-        } catch {}
-    }
+    # 只读：访问外网的 IPv4 流量是不是经过 TUN（见 Get-FpTunRoute）。查不到时当作没有接管，并记下原因。
+    $route = Get-FpTunRoute $tuns
     # 只读：看 IPv6 流量实际从哪张网卡出去（路由表），不发包、不改设置。
     # TUN 持有 ::/1 + 8000::/1，或持有度量最低的 ::/0，才算接管了 IPv6。
     $ipv6Nics = @()
@@ -307,17 +372,21 @@ function Get-FpNetworkSummary {
     $socks = $hasSysProxy -and ($proxyServer -match '(^|;)\s*socks=')
     $socksHttps = $socks -and ($proxyServer -notmatch '(^|;)\s*https=')
     return [pscustomobject]@{
-        SystemProxy   = $hasSysProxy
-        ProxyServer   = $proxyServer
-        Pac           = $hasPac
-        PacUrl        = $pacUrl
-        TunAdapters   = $tuns
-        TunRoute      = $tunRoute
-        HasProxyOrTun = ($hasSysProxy -or $hasPac -or $tuns.Count -gt 0)
-        Ipv6Bypass    = ($ipv6Nics.Count -gt 0)
-        Ipv6Nics      = $ipv6Nics
-        Socks         = $socks
-        SocksHttps    = $socksHttps
+        SystemProxy    = $hasSysProxy
+        ProxyServer    = $proxyServer
+        ProxyHttps     = ($hasSysProxy -and (Test-FpProxyHttps $proxyServer))
+        ProxyBypassAll = ($hasSysProxy -and (Test-FpProxyBypassAll $proxyOverride))
+        Pac            = $hasPac
+        PacUrl         = $pacUrl
+        AutoDetect     = $autoDetect
+        TunAdapters    = $tuns
+        TunRoute       = [bool]$route.Routed
+        TunRouteError  = [string]$route.Error
+        HasProxyOrTun  = ($hasSysProxy -or $hasPac -or $tuns.Count -gt 0)
+        Ipv6Bypass     = ($ipv6Nics.Count -gt 0)
+        Ipv6Nics       = $ipv6Nics
+        Socks          = $socks
+        SocksHttps     = $socksHttps
     }
 }
 
@@ -326,13 +395,60 @@ if (-not (Get-Command Get-NetworkProxySummary -ErrorAction SilentlyContinue)) {
     function Get-NetworkProxySummary { return Get-FpNetworkSummary }
 }
 
+# Get-FpDirectRisk 的原因（与 ui\js\util.js 的 FP.directRisk 逐字相同；{0}、{1} 是占位）
+$FpRiskText = @{
+    R1  = '设置了 PAC 自动代理（{0}）：Chromium 优先按 PAC 脚本决定，脚本可能对网站返回 DIRECT，手动代理只在取不到脚本时才用'
+    R2  = '只有 PAC 自动代理（{0}）：脚本可能对网站返回 DIRECT，代理软件没开、取不到脚本时 Chromium 也会直连'
+    R3  = '系统代理（{0}）只有按协议的条目，没有 https= 或 socks=：HTTPS 网站会直连'
+    R4  = '系统代理的例外列表里有 *：所有网站都不走代理'
+    R5  = 'TUN 网卡 {0} 没有接管访问外网的路由（例如 Tailscale、ZeroTier 只接管组网流量）'
+    R5b = '无法确认 TUN 网卡 {0} 是否接管访问外网的路由（{1}）'
+    R6  = 'IPv6 默认路由走网卡 {0}，没有经过 TUN：支持 IPv6 的网站会看到真实 IPv6。请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6'
+    R7  = '没有检测到系统代理、PAC 或 TUN'
+    R8  = '网络摘要不完整，无法确认有没有代理'
+}
+
+function Get-FpDirectRisk($Net) {
+    # 按网络摘要判断流量会不会直连：返回原因（字符串数组），空数组表示有保护。系统代理要也管 HTTPS、没有 PAC
+    # （Chromium 优先按 PAC 脚本决定）、例外列表不是 *；TUN 要接管访问外网的路由、IPv6 也不绕过它。两者有一个成立就算有保护。
+    # 摘要缺 ProxyHttps / ProxyBypassAll / TunRoute（旧格式）时只返回“不完整”。
+    if ($null -eq $Net -or -not ($Net.PSObject.Properties['ProxyHttps'] -and $Net.PSObject.Properties['ProxyBypassAll'] -and
+                                 $Net.PSObject.Properties['TunRoute'])) {
+        return [string[]]@($FpRiskText.R8)
+    }
+    $pac = "$($Net.PacUrl)".Trim()
+    $tuns = @($Net.TunAdapters | Where-Object { $_ })
+    $routeError = "$($Net.TunRouteError)"
+    $proxyOk = $Net.SystemProxy -eq $true -and $Net.ProxyHttps -eq $true -and -not $pac -and $Net.ProxyBypassAll -ne $true
+    $tunOk = $tuns.Count -gt 0 -and $Net.TunRoute -eq $true -and $Net.Ipv6Bypass -ne $true -and -not $routeError
+    if ($proxyOk -or $tunOk) { return [string[]]@() }
+    $reasons = New-Object 'System.Collections.Generic.List[string]'
+    if ($Net.SystemProxy -eq $true) {
+        if ($pac) { $reasons.Add(($FpRiskText.R1 -f $pac)) }
+        elseif ($Net.ProxyHttps -ne $true) { $reasons.Add(($FpRiskText.R3 -f $Net.ProxyServer)) }
+        elseif ($Net.ProxyBypassAll -eq $true) { $reasons.Add($FpRiskText.R4) }
+    }
+    if ($tuns.Count -gt 0) {
+        $names = $tuns -join ', '
+        if ($routeError) { $reasons.Add(($FpRiskText.R5b -f $names, $routeError)) }
+        elseif ($Net.TunRoute -ne $true) { $reasons.Add(($FpRiskText.R5 -f $names)) }
+        elseif ($Net.Ipv6Bypass -eq $true) { $reasons.Add(($FpRiskText.R6 -f (@($Net.Ipv6Nics) -join ', '))) }
+    }
+    if ($Net.SystemProxy -ne $true -and $pac) { $reasons.Add(($FpRiskText.R2 -f $pac)) }
+    if ($reasons.Count -eq 0) { $reasons.Add($FpRiskText.R7) }
+    return [string[]]$reasons.ToArray()
+}
+
 function Get-ConsistencyWarnings($cfg, $net) {
     $warnings = @()
     if ($cfg.platform -and $cfg.platform -ne 'windows') {
         $warnings += "当前在 Windows 上伪装 platform=$($cfg.platform)，底层 GPU/字体回退可能存在跨系统差异，建议优先使用 windows。"
     }
-    if ($net -and -not $net.HasProxyOrTun) {
-        $warnings += '未检测到开启的 Windows 系统代理或常见 TUN 虚拟网卡，当前流量可能直连。'
+    if ($net) {
+        # 可能直连的原因（Get-FpDirectRisk）；IPv6 绕过 TUN 下面单独提醒，这里不重复
+        $ipv6Reason = $FpRiskText.R6 -f (@($net.Ipv6Nics) -join ', ')
+        $direct = @(Get-FpDirectRisk $net | Where-Object { $_ -cne $ipv6Reason })
+        if ($direct.Count -gt 0) { $warnings += '当前流量可能直连：' + ($direct -join '；') + '。' }
     }
     if ($net -and $net.Ipv6Bypass -and -not $net.SystemProxy) {
         $warnings += ("IPv6 默认路由走网卡 {0}（有公网 IPv6），没有经过 TUN：未开系统代理时，支持 IPv6 的网站（含 claude.ai）可能绕过 TUN 直连并看到真实 IPv6。请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6。" -f ($net.Ipv6Nics -join ', '))
@@ -345,24 +461,10 @@ function Get-ConsistencyWarnings($cfg, $net) {
 }
 
 function Get-FpRequireProxyBlock($Net) {
-    # requireProxy（没有本机代理时）按网络摘要能不能打开：返回拒绝原因，能打开时返回 ''。
-    # 系统代理：Chromium 把流量全交给它，代理软件没开时连接报错而不是直连。TUN：只有访问外网的路由经过它（TunRoute）才算，
-    # 而且 IPv6 不能绕过它。只有 PAC 不算：脚本可能对网站返回 DIRECT，代理软件没开、取不到脚本时 Chromium 也会直连。
-    if ($Net.SystemProxy -eq $true) { return '' }
-    $tuns = @($Net.TunAdapters | Where-Object { $_ })
-    if ($tuns.Count -gt 0 -and $Net.TunRoute -eq $true) {
-        if ($Net.Ipv6Bypass -eq $true) {
-            return ("IPv6 默认路由走网卡 {0}，没有经过 TUN，按设置不打开：支持 IPv6 的网站会看到真实 IPv6。请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6。" -f (@($Net.Ipv6Nics) -join ', '))
-        }
-        return ''
-    }
-    if ($tuns.Count -gt 0) {
-        return "检测到 TUN 网卡 $($tuns -join ', ')，但访问外网的路由不经过它（例如 Tailscale、ZeroTier 只接管组网流量），按设置不打开"
-    }
-    if ($Net.Pac -eq $true) {
-        return '只检测到 PAC 自动代理，按设置不打开：PAC 可能让网站直连（脚本返回 DIRECT，或代理软件没开、取不到脚本时）'
-    }
-    return '没有检测到系统代理、PAC 或 TUN，按设置不打开'
+    # requireProxy（没有本机代理时）按网络摘要能不能打开：返回拒绝原因，能打开时返回 ''。规则见 Get-FpDirectRisk。
+    $risk = @(Get-FpDirectRisk $Net)
+    if ($risk.Count -eq 0) { return '' }
+    return '按设置不打开：' + ($risk -join '；')
 }
 
 # ---------- 内核名单：时区、语言包、显卡档案 ----------
@@ -409,15 +511,32 @@ function Get-FpLocales([string]$EngineDir) {
 }
 
 function Test-FpLang($Value, [string]$EngineDir) {
-    # 返回 '' 或错误提示。--lang 要在这个环境实际用的内核 locales\ 里有语言包，否则 Intl 回落到本机区域：
-    # 有 <lang>.pak 或 <主语言>.pak，或主语言是 en / es / pt / zh 且有任一 <主语言>-*.pak（Chromium 会映射到地区包）。
-    if ($Value -is [string] -and $Value -cmatch '^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}\z') {
-        $locales = @(Get-FpLocales $EngineDir)
-        $primary = $Value.Split('-')[0]
-        if ($locales -contains $Value -or $locales -contains $primary) { return '' }
-        if (($primary -in @('en', 'es', 'pt', 'zh')) -and @($locales | Where-Object { $_ -like "$primary-*" }).Count -gt 0) { return '' }
+    # 返回 '' 或错误提示（与 ui\js\rules.js 同一规则）。内核遇到不按主语言处理的写法、或没有语言包时，Intl 悄悄回落到本机区域：
+    # 1) 先过格式（防注入）；2) 这个环境实际用的内核 locales\ 里有完全同名的 <lang>.pak（区分大小写，如 en-US、es-419、pt-BR）就通过；
+    # 3) 带文字子标签（4 个字母）、三段，或第二段不是地区（2 个字母或 3 位数字）的写法拒绝；4) 大小写要规范（语言小写、地区大写），
+    # 否则网页会原样看到这个写法；5) 只有语言：en、pt 通过（Chromium 映射到 en-US / pt-BR），zh 要写明地区，其余要有同名语言包；
+    # 6) 语言-地区：有 <主语言>.pak，或主语言是 en / es / pt / zh 且有任一 <主语言>-*.pak（Chromium 会映射到地区包）。
+    $missing = "语言「$Value」内核没有对应语言包，Intl 会回落到本机区域"
+    if (-not ($Value -is [string] -and $Value -cmatch '^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}\z')) { return $missing }
+    $locales = @(Get-FpLocales $EngineDir)
+    if ($locales -ccontains $Value) { return '' }
+    $parts = $Value.Split('-')
+    if ($parts.Count -gt 2 -or ($parts.Count -eq 2 -and $parts[1] -notmatch '^([A-Za-z]{2}|[0-9]{3})\z')) {
+        # 弯引号在 PowerShell 里也是字符串定界符：这段用单引号
+        return "语言「$Value」" + '内核不按主语言处理这种写法，会回落到本机区域，请写成“语言-地区”，例如 zh-TW'
     }
-    return "语言「$Value」内核没有对应语言包，Intl 会回落到本机区域"
+    $fixed = $parts[0].ToLowerInvariant()
+    if ($parts.Count -eq 2) { $fixed += '-' + $parts[1].ToUpperInvariant() }
+    if ($Value -cne $fixed) { return "语言「$Value」大小写不规范（正确写法：$fixed）" }
+    $primary = $parts[0]
+    if ($parts.Count -eq 1) {
+        if ($primary -cin 'en', 'pt') { return '' }
+        if ($primary -ceq 'zh') { return "语言「$Value」要写明地区：请写成 zh-CN 或 zh-TW" }
+        return $missing
+    }
+    if ($locales -contains $primary) { return '' }
+    if (($primary -in @('en', 'es', 'pt', 'zh')) -and @($locales | Where-Object { $_ -like "$primary-*" }).Count -gt 0) { return '' }
+    return $missing
 }
 
 function Get-FpGpuProfile($Seed, [string]$Platform) {
@@ -462,9 +581,12 @@ if (-not (Get-Command Test-FpLocalPort -ErrorAction SilentlyContinue)) {
 }
 
 function Get-FpSharedExitProfiles($Processes, [string]$Proxy, [string]$ExceptDir) {
-    # 命令行里有相同 --proxy-server=<值> 的其他正在运行的环境（本安装 profiles 下的）：出口相同，网站可以据此关联
+    # 命令行里 --proxy-server 指向同一个 127.0.0.1:端口 的其他正在运行的环境（本安装 profiles 下的）：出口相同，网站可以据此关联。
+    # 按端口比较、不分 http / socks5：代理客户端的混合端口两种协议都收。
     $names = New-Object 'System.Collections.Generic.List[string]'
-    $token = '(^|\s)' + [regex]::Escape("--proxy-server=$Proxy") + '(\s|$)'
+    $port = Get-FpLocalProxyPort $Proxy
+    if (-not $port) { return [string[]]@() }
+    $token = '(^|\s)--proxy-server=([A-Za-z][A-Za-z0-9+.-]*://)?127\.0\.0\.1:' + $port + '(\s|$)'
     $root = [IO.Path]::GetFullPath($ProfilesDir).TrimEnd('\')
     $self = [IO.Path]::GetFullPath($ExceptDir).TrimEnd('\')
     foreach ($p in @($Processes)) {
@@ -630,9 +752,11 @@ function Get-OtherTextParams([string]$exceptDir) {
     return $used
 }
 
-function New-TextParams([long]$seed, [string]$exceptDir) {
+function New-TextParams([long]$seed, [string]$exceptDir, [hashtable]$Used = $null) {
     # 新环境挑一组未被其他环境使用的 contrast/gamma，避免 Canvas 文字渲染相同。
-    $used = Get-OtherTextParams $exceptDir
+    # -Used：调用方已读好的 Get-OtherTextParams 结果。批量新建时只读一次，每建一个由调用方把新组合加进去，
+    # 免得每个新环境都把 profiles 下的配置全部重读一遍。
+    $used = if ($null -ne $Used) { $Used } else { Get-OtherTextParams $exceptDir }
     $total = $ContrastGrid.Count * $GammaGrid.Count
     $start = (Get-SeedHash $seed 'textParams') % $total
     for ($i = 0; $i -lt $total; $i++) {
@@ -702,7 +826,11 @@ function Get-FpLaunchPlan {
     if (-not (Test-ProfileName $Name)) { throw (New-FpError 'INVALID_CONFIG' "环境名称不合法：$Name") }
     $dir   = Join-Path $ProfilesDir $Name
     try { $cfg = Read-Config $dir }
-    catch { throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 无法读取：$($_.Exception.Message)") }
+    catch {
+        # JSON 语法错误（Read-Config 已去掉原文）；其他是读文件出错，消息里只有路径
+        if ($_.Exception.Data['FpCode']) { throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 $($_.Exception.Message)") }
+        throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 无法读取：$($_.Exception.Message)")
+    }
     # 文件在但不是 JSON 对象（空文件、null、0、[] 等）：不能当成新环境，否则会用新身份覆盖原配置、带着原来的 Cookie 启动
     $isNew = -not (Test-Path -LiteralPath (Join-Path $dir 'fingerprint.json') -PathType Leaf)
     if (-not $isNew -and $cfg -isnot [System.Management.Automation.PSCustomObject]) {
@@ -768,6 +896,12 @@ function Get-FpLaunchPlan {
     if (-not (Test-FpEngineId $cfg.engine)) {
         throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中 engine 无效：$($cfg.engine)。只能留空（自动）或是 $($FpEngineIds -join '、') 之一。")
     }
+    # 命令行用 -Platform 改成 macOS / Linux 时，真实显卡改为按种子档案，和平台一起保存（与界面编辑页切换平台相同）
+    $gpuNotice = ''
+    if ($Platform -and $cfg.platform -cin 'macos', 'linux' -and $cfg.gpu -ceq 'real') {
+        $cfg.gpu = 'seed'
+        $gpuNotice = '显卡改为按种子档案：macOS / Linux 不能用真实显卡'
+    }
     $gpu = $cfg.gpu
     if ($null -ne $gpu -and -not ($gpu -is [string] -and $gpu -cmatch '^(real|seed)\z')) {
         throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中 gpu 无效：$gpu。只能是 real（真实显卡）或 seed（按种子档案）。")
@@ -796,7 +930,7 @@ function Get-FpLaunchPlan {
     if ($tzError) { throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的$tzError。") }
     $engine = Resolve-FpEngine $cfg
     if ((Get-FpEngineCheck $engine) -eq 'mismatch') {
-        throw (New-FpError 'ENGINE_MISMATCH' "内核 $($engine.Id) 的构建清单 fp-engine.json 与目录不符（id 或 chrome.dll 大小不同），已拒绝启动：目录里可能是别的内核，请重新构建。")
+        throw (New-FpError 'ENGINE_MISMATCH' "内核 $($engine.Id) 的构建清单 fp-engine.json 与目录不符（id、配方或 chrome.dll 大小不同），已拒绝启动：目录里可能是别的内核，请重新构建。")
     }
     $langError = Test-FpLang $cfg.lang $engine.Dir
     if ($langError) { throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的$langError。") }
@@ -805,6 +939,7 @@ function Get-FpLaunchPlan {
     # ---------- 组装启动参数 ----------
     $data = Join-Path $dir 'data'
     $warnings = New-Object 'System.Collections.Generic.List[string]'
+    if ($gpuNotice) { $warnings.Add($gpuNotice) }
     $a = @(
         "--fingerprint=$([long]$cfg.seed)"
         "--user-data-dir=`"$data`""
@@ -1009,18 +1144,20 @@ if ($Interactive) {
     Write-Host ''
     Write-Host '========== 指纹浏览器 for Claude ==========' -ForegroundColor Cyan
     Write-Host "  内核：$EngineLabel" -ForegroundColor DarkGray
-    if ($NetSummary.TunAdapters.Count -gt 0) {
+    # 可能直连时（Get-FpDirectRisk）用提醒颜色显示第一条原因；有保护时显示起作用的 TUN 或系统代理
+    $netRisk = @(Get-FpDirectRisk $NetSummary)
+    if ($netRisk.Count -gt 0) {
+        Write-Host ("  网络：跟随系统代理 / TUN（⚠ {0}）" -f $netRisk[0]) -ForegroundColor Yellow
+    } elseif (@($NetSummary.TunAdapters).Count -gt 0 -and $NetSummary.TunRoute -eq $true -and $NetSummary.Ipv6Bypass -ne $true) {
         Write-Host ("  网络：跟随系统代理 / TUN（已检测到 TUN：{0}）" -f ($NetSummary.TunAdapters -join ', ')) -ForegroundColor DarkGray
-    } elseif ($NetSummary.SystemProxy) {
-        Write-Host ("  网络：跟随系统代理 / TUN（已检测到系统代理：{0}）" -f $NetSummary.ProxyServer) -ForegroundColor DarkGray
-    } elseif ($NetSummary.Pac) {
-        Write-Host '  网络：跟随系统代理 / TUN（已检测到 PAC 自动代理）' -ForegroundColor DarkGray
     } else {
-        Write-Host '  网络：跟随系统代理 / TUN（⚠ 未检测到系统代理或常见 TUN，可能直连）' -ForegroundColor Yellow
+        Write-Host ("  网络：跟随系统代理 / TUN（已检测到系统代理：{0}）" -f $NetSummary.ProxyServer) -ForegroundColor DarkGray
     }
     Write-Host ''
     for ($i = 0; $i -lt $list.Count; $i++) {
-        $c = Read-Config $list[$i].FullName
+        # 配置损坏时报出是哪个环境（Read-Config 的消息里不带原文）
+        try { $c = Read-Config $list[$i].FullName }
+        catch { throw "环境「$($list[$i].Name)」的 $($_.Exception.Message)" }
         $pdata = Join-Path $list[$i].FullName 'data'
         $isRun = $chromeProcs | Where-Object { $_.CommandLine -match [regex]::Escape($pdata) }
         $extra = @()
@@ -1064,19 +1201,26 @@ if ($Interactive) {
         $newLang = ([string](Read-Host "语言 [$($editCfg.lang)]（例如 zh-CN、en-US）")).Trim()
         $newSeed = ([string](Read-Host "种子 [$($editCfg.seed)]（输入 R 随机重置，回车保留）")).Trim()
         $changed = $false
-        if ($newTz -and $newTz -ne $editCfg.timezone) {
+        # 区分大小写比较：只改大小写（如 asia/tokyo 改成 Asia/Tokyo）也要重新核对并保存
+        if ($newTz -and $newTz -cne $editCfg.timezone) {
             if ($newTz -notmatch '^[A-Za-z0-9_+/-]+$') { throw "时区格式无效：$newTz" }
             $tzError = Test-FpTimezone $newTz
             if ($tzError) { throw $tzError }
             $editCfg.timezone = $newTz
             $changed = $true
         }
-        if ($newLang -and $newLang -ne $editCfg.lang) {
+        if ($newLang -and $newLang -cne $editCfg.lang) {
             if ($newLang -notmatch '^[A-Za-z0-9-]+$') { throw "语言格式无效：$newLang" }
-            $langError = Test-FpLang $newLang (Resolve-FpEngine $editCfg).Dir
-            if ($langError) { throw $langError }
-            $editCfg.lang = $newLang
-            $changed = $true
+            # 语言包按环境实际用的内核核对；固定的内核不存在（或 engine 写错）时没法核对，这次不改语言
+            $langEngine = $null
+            try { $langEngine = Resolve-FpEngine $editCfg }
+            catch { Write-Host "语言没有修改：$($_.Exception.Message)[E] 里不能改内核：可以在图形界面修改内核，或装好这个内核后再改语言。" -ForegroundColor Yellow }
+            if ($langEngine) {
+                $langError = Test-FpLang $newLang $langEngine.Dir
+                if ($langError) { throw $langError }
+                $editCfg.lang = $newLang
+                $changed = $true
+            }
         }
         $seedBefore = $editCfg.seed
         if ($newSeed -match '^[rR]$') {
@@ -1114,6 +1258,8 @@ if ($Interactive) {
         Start-Sleep -Seconds 2
         return
     }
+    # 用户停在菜单时代理或 TUN 可能已经变了：真正启动前重新取一次网络状态（requireProxy 按它判定）
+    $NetSummary = Get-NetworkProxySummary
 }
 $launched = Start-FingerprintProfile -Name $Name -Timezone $Timezone -Lang $Lang -Platform $Platform -Brand $Brand -Seed $Seed -Url $Url -Net $NetSummary
 $state = if ($launched.IsNew) { '新建并启动' } else { '启动' }

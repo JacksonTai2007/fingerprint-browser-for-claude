@@ -44,17 +44,38 @@ MUTANTS = {
     # 第 3 节其他行
     'timezone case-insensitive': ("New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)",
                                   "New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)"),
-    'lang checked by pattern only': ("if ($locales -contains $Value -or $locales -contains $primary) { return '' }", "return ''"),
+    'lang checked by pattern only': ("    if ($locales -contains $primary) { return '' }", "    return ''"),
     'lang checked against the auto engine': ('$langError = Test-FpLang $cfg.lang $engine.Dir',
                                              '$langError = Test-FpLang $cfg.lang (Resolve-FpEngine $null).Dir'),
     'localProxy any host': ("'^(http|socks5)://127\\.0\\.0\\.1:([1-9][0-9]{0,4})\\z'", "'^(http|socks5)://[^:/]+:([1-9][0-9]{0,4})\\z'"),
     'proxy bypass list added': ('if ($localProxy) { $a += "--proxy-server=$localProxy" }',
                                 'if ($localProxy) { $a += "--proxy-server=$localProxy"; $a += \'--proxy-bypass-list=<-loopback>\' }'),
     'requireProxy ignored': ("        if ($why) { throw (New-FpError 'NO_PROXY' $why) }\n", ''),
-    # requireProxy 的判定（安全审查）：只有 PAC、不接管外网路由的 TUN、IPv6 绕过 TUN 都不算有代理
-    'PAC counts for requireProxy': ("if ($Net.SystemProxy -eq $true) { return '' }", "if ($Net.SystemProxy -eq $true -or $Net.Pac -eq $true) { return '' }"),
-    'TUN counts without the route': ('if ($tuns.Count -gt 0 -and $Net.TunRoute -eq $true) {', 'if ($tuns.Count -gt 0) {'),
-    'IPv6 bypass allowed': ('        if ($Net.Ipv6Bypass -eq $true) {', '        if ($false) {'),
+    # requireProxy 的判定（安全审查，Get-FpDirectRisk）：只有 PAC、不接管外网路由的 TUN、IPv6 绕过 TUN 都不算有代理
+    'PAC counts for requireProxy': ('if ($proxyOk -or $tunOk) { return [string[]]@() }', 'if ($proxyOk -or $tunOk -or $pac) { return [string[]]@() }'),
+    'TUN counts without the route': ('$tunOk = $tuns.Count -gt 0 -and $Net.TunRoute -eq $true -and', '$tunOk = $tuns.Count -gt 0 -and'),
+    'IPv6 bypass allowed': (' -and $Net.Ipv6Bypass -ne $true -and -not $routeError', ' -and -not $routeError'),
+    # 第二轮审查（约定 A）：系统代理要也管 HTTPS、没有 PAC、例外列表不是 *；TUN 要 4 个地址都走它
+    'TUN counts as routed whenever present': (
+        "            if (-not $hop -or $list -notcontains $hop.InterfaceAlias) { return [pscustomobject]@{ Routed = $false; Error = '' } }\n", ''),
+    'summary ignores the route check': ('        TunRoute       = [bool]$route.Routed', '        TunRoute       = ($tuns.Count -gt 0)'),
+    'PAC ignored when a system proxy is set': ('$Net.ProxyHttps -eq $true -and -not $pac -and $Net.ProxyBypassAll -ne $true',
+                                               '$Net.ProxyHttps -eq $true -and $Net.ProxyBypassAll -ne $true'),
+    'per-protocol proxy without https counts': ('$proxyOk = $Net.SystemProxy -eq $true -and $Net.ProxyHttps -eq $true -and',
+                                                '$proxyOk = $Net.SystemProxy -eq $true -and'),
+    'https= / socks= not looked for': ("    if ($Server -notmatch '=') { return $true }", '    return $true'),
+    'bypass list of * ignored': ('-and -not $pac -and $Net.ProxyBypassAll -ne $true', '-and -not $pac'),
+    # 第二轮审查：语言写法、[E]、菜单重新取网络、构建清单配方、共用出口、配置原文、-Platform 改显卡
+    'lang script / three-part tags allowed': ("    if ($parts.Count -gt 2 -or ($parts.Count -eq 2 -and $parts[1] -notmatch '^([A-Za-z]{2}|[0-9]{3})\\z')) {",
+                                              '    if ($false) {'),
+    'lang case not checked': ('    if ($Value -cne $fixed) {', '    if ($false) {'),
+    '[E] compares case-insensitively': ('if ($newTz -and $newTz -cne $editCfg.timezone) {', 'if ($newTz -and $newTz -ne $editCfg.timezone) {'),
+    'menu launches with the old network snapshot': ('    $NetSummary = Get-NetworkProxySummary\n}\n', '}\n'),
+    'manifest recipe not checked': ('$recipe -and $manifest.recipe -is [string] -and $manifest.recipe -ceq $recipe -and', ''),
+    'shared exit compares the scheme too': ("'(^|\\s)--proxy-server=([A-Za-z][A-Za-z0-9+.-]*://)?127\\.0\\.0\\.1:' + $port + '(\\s|$)'",
+                                            "'(^|\\s)' + [regex]::Escape(\"--proxy-server=$Proxy\") + '(\\s|$)'"),
+    'JSON error keeps the parser text': ('throw (New-FpError \'INVALID_CONFIG\' "fingerprint.json 不是有效的 JSON$at，请手动修复")', 'throw'),
+    '-Platform macos keeps a real GPU': ("        $cfg.gpu = 'seed'\n", ''),
     # 显卡档案只给自检页用：读不了时不挡启动
     'unreadable GPU table blocks launches': ("Get-Content -LiteralPath (Join-Path $DataDir 'gpu_profiles_150.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json }\n        catch { return $null }",
                                              "Get-Content -LiteralPath (Join-Path $DataDir 'gpu_profiles_150.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json }\n        catch { throw }"),

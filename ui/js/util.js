@@ -31,6 +31,13 @@
     const text = `${Math.floor(cents / 100)}${rest ? `.${String(rest).padStart(2, '0').replace(/0$/, '')}` : ''}`;
     return n < 0 && cents ? `-${text}` : text;
   };
+  /** 固定两位小数（列表、窗格和编辑页显示文字参数时对齐用）：取值与 num() 相同（也就是启动参数里的值），只补齐末尾的 0 */
+  const num2 = (v) => {
+    const s = num(v);
+    if (s === '—' || /e/i.test(s)) return s;
+    const [whole, frac = ''] = s.split('.');
+    return `${whole}.${frac.padEnd(2, '0')}`;
+  };
 
   // 常用时区（编辑页的快捷选项和旧版下拉框都来自这里；data/timezones.txt 必须包含全部 25 个）
   const CITY = {
@@ -264,18 +271,22 @@
       .filter((g) => g.vendor).map((g) => ({ ...g, vendorLabel: VENDOR[g.vendor] }));
   }
   /**
-   * 档案和本机显卡比厂商：'same'（本机有同厂商的显卡；双显卡的笔记本任一块相同都算）| 'differ' | 'unknown'（读不到本机显卡）
+   * 档案和本机显卡比厂商：'same'（本机认得厂商的显卡全部与档案同厂商）| 'maybe'（本机有不止一家厂商的显卡，其中有与档案相同的：
+   * Windows 上 WebGPU 只报浏览器正在用的那一块，不随 powerPreference 改变，与档案可能相同也可能不同）|
+   * 'differ'（没有一块与档案同厂商）| 'unknown'（读不到本机显卡）
    */
   function gpuMatch(profile, overview) {
     const host = hostGpus(overview);
     if (!profile || !host.length) return 'unknown';
-    return host.some((g) => g.vendor === profile.vendor) ? 'same' : 'differ';
+    const same = host.filter((g) => g.vendor === profile.vendor).length;
+    return !same ? 'differ' : same === host.length ? 'same' : 'maybe';
   }
 
   // ---------- 生效值 ----------
   /**
    * 环境实际生效的值。保存的有效值优先，缺失或无效时用启动器按种子派生的值（p.derived）；从不返回 NaN。
-   * platform 为转小写后的保存值或 ''；hardwareConcurrency 对 macOS 为 null；
+   * platform 为转小写后的保存值或 ''；hardwareConcurrency 对 macOS 为 null，没保存时只有所用内核是隐私内核（自然模式）
+   * 才按种子派生（启动器只给它传 --fingerprint-hardware-concurrency），其他内核为 null（由内核决定）；
    * natural = 所用内核是隐私内核且不是噪声模式；memory = 保存的 deviceMemory，否则隐私内核下为本机档位
    * （与 fp.ps1 一致，噪声模式的环境同样传本机档位），都没有时为 null。另有：
    *   engine        resolveEngine 的结果（固定 / 自动、版本、是否存在）或 null
@@ -302,7 +313,7 @@
     return {
       platform,
       brand,
-      hardwareConcurrency: platform === 'macos' ? null : cpu != null ? toInt(cpu) : finite(d.hardwareConcurrency),
+      hardwareConcurrency: platform === 'macos' ? null : cpu != null ? toInt(cpu) : naturalEngine ? finite(d.hardwareConcurrency) : null,
       textContrast: numIn(p.textContrast, 0, 1) ?? finite(d.textContrast),
       textGamma: numIn(p.textGamma, 1, 2.2) ?? finite(d.textGamma),
       natural: naturalEngine && !isNoise(p.canvas),
@@ -376,8 +387,58 @@
     return a;
   }
 
+  // ---------- 网络：会不会直连（与 fp.ps1 Get-FpDirectRisk 同一规则，原因文字逐字相同） ----------
   /**
-   * 网络提醒（fp.ps1 Get-ConsistencyWarnings 的网络部分）：没有系统代理、PAC 和 TUN 时可能直连；
+   * 这份网络摘要里能挡住直连的出口（Get-FpDirectRisk 的 proxyOk / tunOk）：
+   *   proxy：开着系统代理，覆盖 HTTPS（coversHttps），没有 PAC，例外列表里没有单独的 *；
+   *   tun：检测到 TUN，访问外网的路由经过它（routed，查询没有出错），IPv6 也不绕过它。
+   * 返回 { proxy, tun }；摘要缺 coversHttps / bypassAll / tun.routed 时两者都为 false（无法确认）。
+   */
+  const pacOf = (sp) => (typeof sp.pac === 'string' ? sp.pac.trim() : ''); // 与 fp.ps1 相同：PAC 地址去首尾空白
+  function networkCover(n) {
+    const sp = n?.systemProxy || {}, tun = n?.tun || {}, v6 = n?.ipv6 || {};
+    if (sp.coversHttps == null || sp.bypassAll == null || tun.routed == null) return { proxy: false, tun: false };
+    const routeError = typeof tun.routeError === 'string' ? tun.routeError : '';
+    return {
+      proxy: !!sp.enabled && sp.coversHttps === true && !pacOf(sp) && sp.bypassAll !== true,
+      tun: !!tun.detected && tun.routed === true && !routeError && !v6.bypassesTun,
+    };
+  }
+  /** 可能直连的原因 [{ id: 'R1' … 'R8', text }]，顺序与 fp.ps1 相同；能挡住直连时为 [] */
+  function riskItems(n) {
+    const sp = n?.systemProxy || {}, tun = n?.tun || {}, v6 = n?.ipv6 || {};
+    if (!n || typeof n !== 'object' || sp.coversHttps == null || sp.bypassAll == null || tun.routed == null) {
+      return [{ id: 'R8', text: '网络摘要不完整，无法确认有没有代理' }];
+    }
+    const cover = networkCover(n);
+    if (cover.proxy || cover.tun) return [];
+    const pac = pacOf(sp);
+    const routeError = typeof tun.routeError === 'string' ? tun.routeError : '';
+    const out = [];
+    if (sp.enabled) {
+      if (pac) out.push({ id: 'R1', text: `设置了 PAC 自动代理（${pac}）：Chromium 优先按 PAC 脚本决定，脚本可能对网站返回 DIRECT，手动代理只在取不到脚本时才用` });
+      else if (sp.coversHttps !== true) out.push({ id: 'R3', text: `系统代理（${sp.server ?? ''}）只有按协议的条目，没有 https= 或 socks=：HTTPS 网站会直连` });
+      else if (sp.bypassAll === true) out.push({ id: 'R4', text: '系统代理的例外列表里有 *：所有网站都不走代理' });
+    }
+    if (tun.detected) {
+      if (routeError) out.push({ id: 'R5b', text: `无法确认 TUN 网卡 ${tun.adapter ?? ''} 是否接管访问外网的路由（${routeError}）` });
+      else if (tun.routed !== true) out.push({ id: 'R5', text: `TUN 网卡 ${tun.adapter ?? ''} 没有接管访问外网的路由（例如 Tailscale、ZeroTier 只接管组网流量）` });
+      else if (v6.bypassesTun) {
+        out.push({ id: 'R6', text: `IPv6 默认路由走网卡 ${v6.adapter ?? ''}，没有经过 TUN：支持 IPv6 的网站会看到真实 IPv6。请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6` });
+      }
+    }
+    if (!sp.enabled && pac) out.push({ id: 'R2', text: `只有 PAC 自动代理（${pac}）：脚本可能对网站返回 DIRECT，代理软件没开、取不到脚本时 Chromium 也会直连` });
+    if (!out.length) out.push({ id: 'R7', text: '没有检测到系统代理、PAC 或 TUN' });
+    return out;
+  }
+  /**
+   * 跟随系统的环境按这份网络摘要可能直连的原因（fp.ps1 Get-FpDirectRisk）：字符串数组，空数组表示有保护。
+   * 摘要缺 coversHttps / bypassAll / tun.routed（null 或缺失）时只有“网络摘要不完整”一条。
+   */
+  const directRisk = (n) => riskItems(n).map((r) => r.text);
+
+  /**
+   * 网络提醒（fp.ps1 Get-ConsistencyWarnings 的网络部分）：directRisk 去掉 IPv6 那一条后不为空时提醒可能直连；
    * IPv6 绕过 TUN 只在没开系统代理时提醒；系统代理含 socks= 时提醒。界面上的提醒数都用这个数组的长度。
    * fp.ps1 只在检测到 TUN 时才检查 IPv6（Ipv6Bypass 不会在没有 TUN 时为真），这里同样要求 tun.detected，
    * 与网络页 IPv6 行的“未检查”一致。设了本机代理的环境不受这些影响（启动器对它们不出这类提醒）。
@@ -386,9 +447,8 @@
     if (!n) return [];
     const sp = n.systemProxy || {}, tun = n.tun || {}, v6 = n.ipv6 || {};
     const out = [];
-    if (!sp.enabled && !sp.pac && !tun.detected) {
-      out.push({ id: 'direct', title: '流量可能直连', text: '未检测到开启的 Windows 系统代理、PAC 自动代理或常见 TUN 虚拟网卡，当前流量可能直连。' });
-    }
+    const direct = riskItems(n).filter((r) => r.id !== 'R6').map((r) => r.text);
+    if (direct.length) out.push({ id: 'direct', title: '流量可能直连', text: `当前流量可能直连：${direct.join('；')}。` });
     if (v6.bypassesTun && tun.detected && !sp.enabled) {
       out.push({ id: 'ipv6', title: 'IPv6 可能绕过 TUN',
         text: `IPv6 默认路由走网卡 ${v6.adapter || '（未知）'}（有公网 IPv6），没有经过 TUN：未开系统代理时，支持 IPv6 的网站（含 claude.ai）可能绕过 TUN 直连并看到真实 IPv6。请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6。` });
@@ -402,19 +462,13 @@
   }
 
   /**
-   * requireProxy 的环境按这份网络摘要会不会被拒绝打开（fp.ps1 Get-FpRequireProxyBlock，文字相同）：返回拒绝原因，能打开时返回 ''。
-   * 系统代理算；TUN 只有接管了访问外网的路由（tun.routed）、IPv6 也不绕过它才算；只有 PAC 不算（脚本可能返回 DIRECT）。
+   * requireProxy 的环境按这份网络摘要会不会被拒绝打开（fp.ps1 Get-FpRequireProxyBlock，文字相同）：
+   * 返回 '按设置不打开：' + 全部原因（directRisk），能打开时返回 ''；没有摘要（还没读到）时返回 ''。
    */
   function requireProxyBlock(n) {
     if (!n) return '';
-    const sp = n.systemProxy || {}, tun = n.tun || {}, v6 = n.ipv6 || {};
-    if (sp.enabled) return '';
-    if (tun.detected && tun.routed === true) {
-      return v6.bypassesTun ? `IPv6 默认路由走网卡 ${v6.adapter || ''}，没有经过 TUN，按设置不打开：支持 IPv6 的网站会看到真实 IPv6。请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6。` : '';
-    }
-    if (tun.detected) return `检测到 TUN 网卡 ${tun.adapter || ''}，但访问外网的路由不经过它（例如 Tailscale、ZeroTier 只接管组网流量），按设置不打开`;
-    if (sp.pac) return '只检测到 PAC 自动代理，按设置不打开：PAC 可能让网站直连（脚本返回 DIRECT，或代理软件没开、取不到脚本时）';
-    return '没有检测到系统代理、PAC 或 TUN，按设置不打开';
+    const risk = directRisk(n);
+    return risk.length ? `按设置不打开：${risk.join('；')}` : '';
   }
 
   // 文字参数相同的环境（fp.ps1 Get-OtherTextParams）：按列表数组缓存一次，避免每行都扫描全部环境。
@@ -465,8 +519,9 @@
    * 环境的提醒：[{ kind, level: 'warn' | 'info', tag?, title, text, field?, with? }]，tag 是列表里的短标签。
    *   warn：'config'（配置文件读不了）、'seed'（种子无效）、'invalid'（品牌 / gpu / fullVersion / localProxy / requireProxy / engine
    *         的值无效，启动器会拒绝打开）、'region'（时区或语言不在内核名单里，field 为 timezone | lang）、'twin'（文字参数重复）、
-   *         'platform'（macOS / Linux 伪装可被识破，或平台值无效）、'gpu'（WebGL 档案与本机显卡厂商不同）、'brand'（内核不识别的品牌）、
-   *         'engine'（固定的内核没有安装、构建清单不符或取不到版本，启动器会拒绝打开；FP.state.engines 读到后才检查是否安装）、
+   *         'platform'（macOS / Linux 伪装可被识破，或平台值无效）、'gpu'（WebGL 档案与本机显卡厂商不同；双显卡时可能不同）、
+   *         'brand'（内核不识别的品牌）、'engine'（固定的内核没有安装、构建清单不符或取不到版本，启动器会拒绝打开；
+   *         FP.state.engines 读到后才检查是否安装。固定到原版内核时 Canvas 伪装已禁用，启动器每次打开都提醒）、
    *         'cpu'（保存的 CPU 线程数超过本机，启动器每次打开都提醒）
    *   info：'gpu'（WebGL 按种子档案）、'brand'（Edge 无法复现的部分）、'proxy'（与其他环境共用本机代理端口）、
    *         'cjk'（语言与本机界面语言同为中 / 日 / 韩文，语言包字体被内核隐藏）、'noise'（噪声模式）
@@ -504,8 +559,9 @@
       out.push({ kind: 'region', field: 'lang', level: 'warn', tag: '语言无效', title: `语言无效：${p.lang == null || p.lang === '' ? '（缺失）' : shown(p.lang)}`,
         text: '启动器会拒绝打开这个环境；语言要写成 en-US 这样的形式。' });
     } else if (Array.isArray(choices?.locales) && choices.locales.length && r.lang(p.lang, choices.locales)) {
-      out.push({ kind: 'region', field: 'lang', level: 'warn', tag: '语言无效', title: `语言「${p.lang}」没有对应的语言包`,
-        text: '启动器会拒绝打开这个环境，免得 Intl 悄悄回落到本机区域；请在编辑页换一个语言。' });
+      // 没有语言包、写法内核不按主语言处理、大小写不规范、只写 zh：原因见 rules.js 的语言规则
+      out.push({ kind: 'region', field: 'lang', level: 'warn', tag: '语言无效', title: `语言「${p.lang}」不能用`,
+        text: `${r.lang(p.lang, choices.locales)}。启动器会拒绝打开这个环境，免得 Intl 悄悄回落到本机区域；请在编辑页换一个语言。` });
     }
 
     // 新字段的值无效：启动器拒绝打开
@@ -557,6 +613,10 @@
       if (match === 'differ') {
         out.push({ kind: 'gpu', level: 'warn', tag: '显卡不符', title: `WebGL 档案「${profile.label}」与本机显卡厂商不同`,
           text: `WebGL 报 ${profile.vendorLabel}，WebGPU 仍报本机的 ${hostText}，网页对比两者就能识破；改用真实显卡可以消除。` });
+      } else if (match === 'maybe') {
+        out.push({ kind: 'gpu', level: 'warn', tag: '显卡可能不符', title: `WebGL 档案「${profile.label}」可能与 WebGPU 报的显卡厂商不同`,
+          text: `双显卡（本机有 ${hostText}）：WebGPU 只报浏览器正在用的那块显卡（Windows 上不随 powerPreference 改变），`
+            + `可能与按种子的 ${profile.vendorLabel} 档案不同；请用「体检」确认，或改用真实显卡。` });
       } else {
         out.push({ kind: 'gpu', level: 'info', title: `WebGL 按种子档案：${profile.label}`,
           text: match === 'same'
@@ -595,6 +655,11 @@
     } else if (engine && engine.exists !== false && !engine.version && p.fullVersion === 'engine' && p.brand === 'Chrome') {
       out.push({ kind: 'engine', level: 'warn', tag: '取不到版本', title: `取不到内核「${engine.label}」的版本`,
         text: '完整版本号设为与内核一致时，启动器会拒绝打开；可以在编辑页改成按种子。' });
+    }
+    // 固定到原版内核：Canvas 伪装关闭（--disable-spoofing=canvas），启动器每次打开都提醒，文字与 fp.ps1 相同
+    if (engine?.pinned && engine.id === 'chromium' && engine.exists !== false) {
+      out.push({ kind: 'engine', level: 'warn', tag: '原版内核', title: '这个环境固定使用原版内核：Canvas 伪装已禁用。',
+        text: '网页读到的 Canvas 是本机的真实输出，同一台电脑上固定在原版内核的环境之间可能相同、可被关联；在编辑页把内核改回自动，或固定到修复内核。' });
     }
 
     // 语言与本机界面语言同为中 / 日 / 韩文：隐私内核（和 CJK 修复内核）隐藏了语言包字体
@@ -642,8 +707,8 @@
   };
 
   Object.assign(FP, {
-    esc, num, city, langLabel, localTime, utcOffset, relTime, debounce,
-    effective, textParams, launchArgs, networkWarnings, requireProxyBlock, notices, isNatural,
+    esc, num, num2, city, langLabel, localTime, utcOffset, relTime, debounce,
+    effective, textParams, launchArgs, networkCover, directRisk, networkWarnings, requireProxyBlock, notices, isNatural,
     resolveEngine, engineLabel, gpuProfile, gpuLabel, gpuVendorOf, hostGpus, gpuMatch, loadChoices, loadEngines,
     TIMEZONES, TZ_PRESETS, LANGS, PLATFORM, ENGINES, CROSS_TELLS, GPU_VENDORS: VENDOR,
   });

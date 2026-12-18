@@ -295,15 +295,16 @@ BASE_STATUS = {r: 'ok' for r in RULE_IDS}
 BASE_STATUS['fonts.cjkLang'] = 'na'  # en-US 不是中日韩语言
 
 
-def case(name, observed=None, expected=None, want=None, no_expected=False):
-    """observed / expected 是对基线的修改函数；want 只列需要断言的规则。"""
+def case(name, observed=None, expected=None, want=None, no_expected=False, has=None, lacks=None):
+    """observed / expected 是对基线的修改函数；want 只列需要断言的规则。
+    has / lacks：{规则 id: 文字}，该规则的 detail 必须包含 / 不能包含这段文字。"""
     o = base_observed()
     e = None if no_expected else base_expected()
     if observed:
         observed(o)
     if expected and e is not None:
         expected(e)
-    return {'name': name, 'observed': o, 'expected': e, 'want': want or {}}
+    return {'name': name, 'observed': o, 'expected': e, 'want': want or {}, 'has': has or {}, 'lacks': lacks or {}}
 
 
 def set_tz(o, zone, offsets_from=None):
@@ -379,6 +380,20 @@ def synthetic_cases():
              want={'tz.fallback': 'ok'}),
         case('时区别名 Etc/UTC → UTC', lambda o: set_tz(o, 'UTC'), lambda e: e.update({'timezone': 'Etc/UTC'}),
              {'tz.fallback': 'ok'}),
+        case('时区别名反过来：网页 Asia/Kolkata，预期 Asia/Calcutta', lambda o: set_tz(o, 'Asia/Kolkata'),
+             lambda e: e.update({'timezone': 'Asia/Calcutta'}), {'tz.fallback': 'ok'}),
+        # 偏移相同但名字不同的时区不是别名：网页读 resolvedOptions().timeZone 就能看出来（--timezone 没生效、回落到本机时最常见）
+        case('偏移相同、名字不同：预期 Asia/Hong_Kong，网页 Asia/Singapore', lambda o: set_tz(o, 'Asia/Singapore'),
+             lambda e: e.update({'timezone': 'Asia/Hong_Kong'}), {'tz.fallback': 'warn'},
+             has={'tz.fallback': '网页读到的时区名是 Asia/Singapore，与设置的 Asia/Hong_Kong 不同'}),
+        case('偏移相同、名字不同：预期 Asia/Singapore，网页 Asia/Shanghai', lambda o: set_tz(o, 'Asia/Shanghai'),
+             lambda e: e.update({'timezone': 'Asia/Singapore'}), {'tz.fallback': 'warn'}),
+        case('偏移相同、名字不同：预期 Asia/Taipei，网页 Asia/Shanghai', lambda o: set_tz(o, 'Asia/Shanghai'),
+             lambda e: e.update({'timezone': 'Asia/Taipei'}), {'tz.fallback': 'warn'}),
+        case('偏移相同、名字不同：预期 Australia/Perth，网页 Asia/Shanghai', lambda o: set_tz(o, 'Asia/Shanghai'),
+             lambda e: e.update({'timezone': 'Australia/Perth'}), {'tz.fallback': 'warn'}),
+        case('偏移相同、名字不同：预期 Europe/Paris，网页 Europe/Berlin', lambda o: set_tz(o, 'Europe/Berlin'),
+             lambda e: e.update({'timezone': 'Europe/Paris'}), {'tz.fallback': 'warn'}),
         case('拼错的时区：内核不认识', lambda o: set_tz(o, 'Asia/Singapore'),
              lambda e: e.update({'timezone': 'America/New_Yrok'}), {'tz.fallback': 'warn'}),
         case('小写时区：内核回落', lambda o: set_tz(o, 'Asia/Singapore'),
@@ -408,10 +423,17 @@ def synthetic_cases():
         case('旧式 GREASE 品牌（前导空格）不算品牌',
              lambda o: (no_brand(o), o['uaData']['brands'][0].update({'brand': ' Not A;Brand', 'version': '99'})),
              lambda e: e.update({'brand': '', 'fullVersion': None}), {'ua.brand': 'ok'}),
+        # “与内核一致”只对 Chrome 生效：其他品牌不给这条建议
         case('Edge 品牌一致，完整版本按种子', edge_brand, lambda e: e.update({'brand': 'Edge', 'fullVersion': None}),
-             {'ua.brand': 'ok', 'ua.fullVersion': 'info', 'ua.platform': 'ok'}),
+             {'ua.brand': 'ok', 'ua.fullVersion': 'info', 'ua.platform': 'ok'},
+             has={'ua.fullVersion': '品牌不是 Chrome 时完整版本号由内核按种子生成'}, lacks={'ua.fullVersion': '可在编辑页改为'}),
         case('不指定品牌', no_brand, lambda e: e.update({'brand': '', 'fullVersion': None}),
-             {'ua.brand': 'ok', 'ua.fullVersion': 'info'}),
+             {'ua.brand': 'ok', 'ua.fullVersion': 'info'}, lacks={'ua.fullVersion': '可在编辑页改为'}),
+        case('Chrome 品牌、完整版本按种子：可改为与内核一致',
+             lambda o: (o['uaData']['high'].update({'uaFullVersion': '150.0.7871.187'}),
+                        [b.update({'version': '150.0.7871.187'}) for b in o['uaData']['high']['fullVersionList'][1:]]),
+             lambda e: e.update({'fullVersion': None}), {'ua.fullVersion': 'info'},
+             has={'ua.fullVersion': '可在编辑页改为“与内核一致”'}),
         case('内核不识别的品牌 Opera', no_brand, lambda e: e.update({'brand': 'Opera', 'fullVersion': None}),
              {'ua.brand': 'warn'}),
         case('任意品牌 Foo 写进 UA', lambda o: (no_brand(o), o['navigator'].update({'userAgent': UA_WIN + ' foo/foo'})),
@@ -447,6 +469,14 @@ def synthetic_cases():
                                            'lowPower': {'vendor': 'intel', 'architecture': 'gen-12lp'}}),
              want={'gpu.vendorMatch': 'info'}),
         case('预期种子档案与实际渲染器不同', expected=gpu_seed, want={'gpu.expected': 'warn', 'gpu.vendorMatch': 'ok'}),
+        # 显卡档案表缺失或读不了：启动器照常启动，预期里 webgl 为 null；内核仍按种子伪装，只是没法比对
+        case('按种子但没有预期档案（Windows）：无法比对', lambda o: gl(o, INTEL0['renderer'], INTEL0['vendor']),
+             lambda e: e.update({'gpu': 'seed', 'webgl': None}), {'gpu.expected': 'na'},
+             has={'gpu.expected': 'gpu_profiles_150.json'}),
+        case('按种子但没有预期档案（macOS）：无法比对', macos, lambda e: (mac_expected(e), e.update({'webgl': None})),
+             {'gpu.expected': 'na'}),
+        case('按种子但没有预期档案（不指定平台）：无法比对', expected=lambda e: e.update({'platform': '', 'gpu': 'seed', 'webgl': None}),
+             want={'gpu.expected': 'na'}),
         case('声明 Linux 却报 Direct3D 渲染器', expected=lambda e: e.update({'platform': 'linux', 'gpu': 'seed', 'webgl': None}),
              want={'gpu.expected': 'warn', 'ua.platform': 'warn'}),
         case('噪声：像素陷阱、measureText、音频、ClientRects', noisy,
@@ -562,6 +592,13 @@ def unit_tests(chrome):
                 if got[rid] != status:
                     detail = next(r['detail'] for r in report if r['id'] == rid)
                     failures.append(f'{c["name"]}：{rid} 应为 {status}，实际 {got[rid]}（{detail}）')
+            details = {r['id']: r['detail'] for r in report}
+            for rid, text in c['has'].items():
+                if text not in details[rid]:
+                    failures.append(f'{c["name"]}：{rid} 的说明应包含「{text}」，实际：{details[rid]}')
+            for rid, text in c['lacks'].items():
+                if text in details[rid]:
+                    failures.append(f'{c["name"]}：{rid} 的说明不应包含「{text}」，实际：{details[rid]}')
             if c['name'].startswith('全部一致') and 'warn' in got.values():
                 failures.append(f'{c["name"]}：出现 warn：{[r for r in report if r["status"] == "warn"]}')
         assert not failures, '\n'.join(failures)

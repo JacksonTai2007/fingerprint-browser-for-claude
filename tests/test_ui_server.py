@@ -12,7 +12,10 @@ are compared with the Python replica in test_launcher.py), imports an export int
 checks that ui/js/mock-api.js, ui/js/api.js and $UiMethods list the same functions and that one call sequence gives the
 same payload shapes, error codes and field names on the mock (run in node when available) and on the service, and
 finally drives the real UI in headless Chrome when available (including: the switch preview of util.js launchArgs equals
-the switches the launcher really passes).
+the switches the launcher really passes). Separate temporary installs check directory names that do not survive a Win32
+round trip (made through \\\\?\\ paths), a case-sensitive profiles directory (fsutil setCaseSensitiveInfo on that temporary
+directory only) and how often a batch reads the other profiles; the real recycle bin function is called only on
+directories the shell cannot move or put into the recycle bin.
 """
 import base64
 import http.client
@@ -30,10 +33,34 @@ from pathlib import Path
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_launcher import (PS, SOURCE, EXPECTED_KEYS, LOCALES, VERSION, derived_cpu, derived_text,  # noqa: E402
+from test_launcher import (PS, SOURCE, CONTRAST, GAMMA, EXPECTED_KEYS, LOCALES, VERSION, derived_cpu, derived_text,  # noqa: E402
                            effective_text, expected_for, launch_args, make_engine, memory_bucket, new_cpu, new_text,
                            profile_natural, used_text, valid_seed)
-from test_launcher import net as synthetic_net  # noqa: E402
+from test_launcher import net as launcher_net  # noqa: E402
+
+# Summary fields of the network rule (fp.ps1 Get-FpNetworkSummary) that test_launcher.net() may not fill in.
+NET_FIELDS = ('ProxyHttps', 'ProxyBypassAll', 'AutoDetect', 'TunRouteError')
+
+
+def synthetic_net(system=False, pac=False, tuns=(), tun_route=None, ipv6=(), **fields):
+    """test_launcher.net() plus the fields Get-FpNetworkSummary adds: ProxyHttps (one proxy for every protocol, or an
+    https= / socks= entry), ProxyBypassAll, AutoDetect (only shown) and TunRouteError. Keyword arguments named like
+    summary fields (ProxyServer, ProxyBypassAll, TunRouteError…) override them."""
+    n = launcher_net(system=system, pac=pac, tuns=tuns, tun_route=tun_route, ipv6=ipv6)
+    n.update(fields)
+    server = n['ProxyServer'] if n['SystemProxy'] else ''
+    keys = {e.split('=', 1)[0].strip().lower() for e in server.split(';') if '=' in e}
+    defaults = {'ProxyHttps': bool(n['SystemProxy']) and ('=' not in server or bool(keys & {'https', 'socks'})),
+                'ProxyBypassAll': False, 'AutoDetect': None, 'TunRouteError': '',
+                'Socks': 'socks' in keys, 'SocksHttps': 'socks' in keys and 'https' not in keys}
+    return n | {k: v for k, v in defaults.items() if k not in fields}
+
+
+def strict_json(content):
+    """JSON as the interface's res.json() reads it: bare NaN / Infinity make the whole response unreadable."""
+    def refuse(constant):
+        raise ValueError(f'{constant} is not JSON')
+    return json.loads(content, parse_constant=refuse)
 
 WRAPPER = r'''
 $ErrorActionPreference = 'Stop'
@@ -138,12 +165,16 @@ GPUS = [{'Name': 'NVIDIA GeForce RTX 4060 Laptop GPU', 'PNPDeviceID': 'PCI\\VEN_
         {'Name': 'Intel(R) UHD Graphics', 'PNPDeviceID': 'PCI\\VEN_8086&DEV_A788&SUBSYS_0B751028&REV_04\\3&11583659&0&10'}]
 
 
+# The recipe tools/repair_canvas.py builds into each engine directory (fp.ps1 Get-FpEngineCheck checks it).
+RECIPES = {'chromium-privacy-150': 'privacy', 'chromium-canvas-font-fixed-150': 'canvas-font', 'chromium-canvas-fixed-150': 'canvas'}
+
+
 def write_manifest(root, engine, size=None, engine_id=None):
     """fp-engine.json as tools/repair_canvas.py writes it; size / engine_id override the real values to make a mismatch."""
     directory = root / engine
     real = (directory / 'chrome.dll').stat().st_size
     (directory / 'fp-engine.json').write_text(json.dumps({
-        'schema': 1, 'id': engine_id or engine, 'recipe': 'fixture', 'sourceVersion': VERSION,
+        'schema': 1, 'id': engine_id or engine, 'recipe': RECIPES.get(engine, 'fixture'), 'sourceVersion': VERSION,
         'chromeDllSize': real if size is None else size, 'builtAt': '2026-12-18T00:00:00+00:00'}), encoding='utf-8')
 
 
@@ -182,6 +213,20 @@ EXPORT_KEYS = ['seed', 'platform', 'brand', 'timezone', 'lang', 'canvas', 'hardw
                'deviceMemory', 'gpu', 'fullVersion', 'engine', 'localProxy', 'requireProxy', 'group', 'note', 'created']
 BASE = dict(platform='windows', brand='Chrome', timezone='UTC', lang='en-US')
 NEW_NAME = re.compile(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d')
+# Profile names checked code point by code point (fp-ui.ps1 Get-UiNameError, ui/js/rules.js name): refused names with a
+# part of the reason, and names that are fine. Default_Ignorable code points (also outside the BMP), format characters,
+# spaces other than U+0020, private use / unassigned code points, and names not in NFC are refused.
+INVISIBLE, SPACES, UNKNOWN, NOT_NFC = '不可见字符', '特殊空格', '字符表里没有', '名称含未规范化的组合字符'
+BAD_NAMES = [('Shop\u034f', INVISIBLE), ('Shop\ufe0f', INVISIBLE), ('Shop\u3164', INVISIBLE), ('\u115fShop', INVISIBLE),
+             ('Shop\uffa0', INVISIBLE), ('Shop\u180b', INVISIBLE), ('Shop\u00ad', INVISIBLE), ('Shop\u061c', INVISIBLE),
+             ('Shop\U000e0041', INVISIBLE), ('Shop\U000e0001', INVISIBLE), ('Shop\U0001d173', INVISIBLE),
+             ('Shop\U0001bca0', INVISIBLE), ('Shop\U000e0100', INVISIBLE), ('Shop\u2065', INVISIBLE), ('Shop\u200dA', INVISIBLE),
+             ('Shop\u00a0A', SPACES), ('Shop\u3000A', SPACES), ('Shop\u2007A', SPACES), ('Shop\u202fA', SPACES),
+             ('Shop\ue000', UNKNOWN), ('Shop\u0378', UNKNOWN), ('Shop\U000f0000', UNKNOWN),
+             ('Cafe\u0301', NOT_NFC), ('\u1100\u1161Shop', NOT_NFC), ('\u212bngstrom', NOT_NFC)]
+# Newer than the Unicode tables of .NET Framework: unassigned for the service (an accepted difference from the interface)
+SERVICE_ONLY_BAD_NAMES = [('\U0001f970 Shop', UNKNOWN)]
+GOOD_NAMES = ['Café 店铺', '\U00020000 古', 'Ünïcödé-[1]', '\U0001f600 Shop', '★ A · B', 'Ångström']
 
 # A stand-in browser process for closeProfiles: top-level windows of class Chrome_WidgetWin_1 (visible, off screen, no
 # taskbar button, never activated), Chrome_WidgetWin_0 (hidden) and FP_Other (visible). Every WM_CLOSE is logged with the
@@ -471,7 +516,7 @@ class Service:
         headers = {'Content-Type': ctype, 'Origin': self.origin if origin is None else origin,
                    'X-FP-Token': self.token if token is None else token}
         status, hdrs, content = self.raw('POST', f'/api/{method}', {'args': list(args)} if body is None else body, headers)
-        return status, (json.loads(content) if content else None), hdrs
+        return status, (strict_json(content) if content else None), hdrs
 
     def ok(self, method, *args):
         status, data, _ = self.api(method, *args)
@@ -670,7 +715,9 @@ def main():
             assert overview['engine'] == {'id': 'chromium-privacy-150', 'label': '150 隐私内核', 'naturalMode': True, 'version': VERSION}, overview['engine']
             net = overview['network']
             assert set(net) == {'checkedAt', 'systemProxy', 'tun', 'ipv6'} and abs(net['checkedAt'] / 1000 - time.time()) < 120
-            assert set(net['systemProxy']) == {'enabled', 'server', 'socks', 'pac'} and set(net['tun']) == {'detected', 'adapter', 'routed'}
+            assert set(net['systemProxy']) == {'enabled', 'server', 'socks', 'pac', 'coversHttps', 'bypassAll', 'autoDetect'}, net
+            assert set(net['tun']) == {'detected', 'adapter', 'routed', 'routeError'} and isinstance(net['tun']['routeError'], str), net
+            assert all(net['systemProxy'][k] in (True, False, None) for k in ('coversHttps', 'bypassAll', 'autoDetect')), net
             assert set(svc.ok('runNetworkCheck')) == set(net)
             # One adapter stays a list; a failed or empty query gives []
             gpus_file.write_text(json.dumps(GPUS[1:]), encoding='utf-8')
@@ -683,9 +730,27 @@ def main():
             # Synthetic network state reaches the overview unchanged
             set_net(synthetic_net(system=True, tuns=['Wintun']))
             n = svc.ok('runNetworkCheck')
-            assert n['systemProxy'] == {'enabled': True, 'server': '127.0.0.1:7890', 'socks': False, 'pac': ''} and n['tun'] == {'detected': True, 'adapter': 'Wintun', 'routed': True}, n
+            assert n['systemProxy'] == {'enabled': True, 'server': '127.0.0.1:7890', 'socks': False, 'pac': '', 'coversHttps': True,
+                                        'bypassAll': False, 'autoDetect': None}, n
+            assert n['tun'] == {'detected': True, 'adapter': 'Wintun', 'routed': True, 'routeError': ''}, n
             set_net(synthetic_net(tuns=['Tailscale'], tun_route=False))
-            assert svc.ok('runNetworkCheck')['tun'] == {'detected': True, 'adapter': 'Tailscale', 'routed': False}
+            assert svc.ok('runNetworkCheck')['tun'] == {'detected': True, 'adapter': 'Tailscale', 'routed': False, 'routeError': ''}
+            # Per-protocol proxy without https=, a * bypass, automatic detection on, a route that could not be checked
+            set_net(synthetic_net(system=True, pac=True, tuns=['Clash'], tun_route=False, ProxyServer='http=127.0.0.1:7890',
+                                  ProxyBypassAll=True, AutoDetect=True, TunRouteError='Find-NetRoute 不可用'))
+            n = svc.ok('runNetworkCheck')
+            assert n['systemProxy'] == {'enabled': True, 'server': 'http=127.0.0.1:7890', 'socks': False, 'pac': 'http://127.0.0.1/proxy.pac',
+                                        'coversHttps': False, 'bypassAll': True, 'autoDetect': True}, n
+            assert n['tun'] == {'detected': True, 'adapter': 'Clash', 'routed': False, 'routeError': 'Find-NetRoute 不可用'}, n
+            set_net(synthetic_net(system=True, AutoDetect=False))
+            assert svc.ok('runNetworkCheck')['systemProxy']['autoDetect'] is False
+            # A summary without the new fields (an older launcher): unknown, not "covered"
+            set_net({k: v for k, v in synthetic_net(system=True).items() if k not in NET_FIELDS})
+            n = svc.ok('runNetworkCheck')
+            assert (n['systemProxy']['coversHttps'], n['systemProxy']['bypassAll'], n['systemProxy']['autoDetect'], n['tun']['routeError']) == (None, None, None, ''), n
+            # Without TunRoute as well: whether the TUN carries the route is unknown (null), not "not routed"
+            set_net({k: v for k, v in synthetic_net(tuns=['Wintun']).items() if k != 'TunRoute'})
+            assert svc.ok('runNetworkCheck')['tun'] == {'detected': True, 'adapter': 'Wintun', 'routed': None, 'routeError': ''}
             set_net(None)
             listing = svc.ok('listEngines')
             assert listing['version'] == VERSION, listing
@@ -713,7 +778,8 @@ def main():
             for bad in ('0', '01', ' 5', '5 ', '+5', '1e5', 'abc', '9223372036854775808', '', None, 5.5, [5], {'a': 1}, True):
                 assert svc.error(400, 'suggestIdentity', bad)['fields'].keys() == {'seed'}, bad
             print('PASS: listProfiles returns the launcher fields as stored (new ones too, never the legacy proxy) + exact derived values + lastLaunched / lastEngine from state.json; '
-                  'overview (UI language, GPUs), engines (version / check / pinned), choices, network, seeds, suggestions')
+                  'overview (UI language, GPUs), engines (version / check / pinned), choices, network (HTTPS coverage, * bypass, '
+                  'automatic detection, route errors; null when the summary lacks them), seeds, suggestions')
 
             # ---------- creating ----------
             before = sorted(p.name for p in (root / 'profiles').iterdir())
@@ -750,6 +816,25 @@ def main():
             for change, field in bad_fields:
                 err = svc.error(400, 'createProfile', {**base, **change})
                 assert err['code'] == 'INVALID_CONFIG' and field in err['fields'], (change, err)
+            # Names are checked code point by code point (characters outside the BMP too): invisible characters (format, Unicode
+            # Default_Ignorable: zero width, combining grapheme joiner, variation selectors, Hangul fillers, tags), spaces other
+            # than U+0020, private use / unassigned code points, and names not in NFC are refused, with the reason. .NET
+            # Framework's Unicode tables are older than the browser's: newer characters count as unassigned on the service only
+            for name, why in BAD_NAMES + SERVICE_ONLY_BAD_NAMES:
+                err = svc.error(400, 'createProfile', {**base, 'name': name})
+                assert set(err['fields']) == {'name'} and why in err['fields']['name'], (ascii(name), err)
+            assert sorted(p.name for p in (root / 'profiles').iterdir()) == before, 'a refused name left something behind'
+            # Ordinary letters, CJK (also outside the BMP), symbols, emoji .NET knows, NFC accents and ASCII spaces are fine
+            for i, name in enumerate(GOOD_NAMES):
+                assert svc.ok('createProfile', {**base, 'name': name, 'seed': str(14000 + i)})['name'] == name, ascii(name)
+            assert {p['name'] for p in svc.ok('listProfiles')} >= set(GOOD_NAMES)
+            for name in GOOD_NAMES:
+                shutil.rmtree(root / 'profiles' / name)
+            # Numbers: "NaN" / "Infinity" pass [double]::TryParse but are in no range; nothing is written
+            for field in ('textContrast', 'textGamma', 'deviceMemory', 'hardwareConcurrency'):
+                for bad in ('NaN', ' NaN ', 'Infinity', '-Infinity'):
+                    assert set(svc.error(400, 'createProfile', {**base, field: bad})['fields']) == {field}, (field, bad)
+            assert sorted(p.name for p in (root / 'profiles').iterdir()) == before, 'a refused number left something behind'
             hint = svc.error(400, 'createProfile', {**base, 'timezone': 'america/new_york'})['fields']['timezone']
             assert '内核不认识' in hint and '正确写法：America/New_York' in hint, hint
             assert '没有对应语言包' in svc.error(400, 'createProfile', {**base, 'lang': 'xx-YY'})['fields']['lang']
@@ -1012,24 +1097,50 @@ def main():
             assert args == launch_args(root, 'Local Proxy', config('Local Proxy'), 'chromium-privacy-150'), args
             assert args[args.index(f'--proxy-server=socks5://127.0.0.1:{port}') + 1].startswith('--load-extension='), args
             assert any('与正在运行的「Twin」共用出口' in w for w in warnings) and not any('Noise' in w for w in warnings), warnings
-            assert not any('未检测到' in w for w in warnings), warnings
+            assert not any('可能直连' in w for w in warnings), warnings
             running()
-            assert any('未检测到' in w for w in svc.ok('launchProfile', 'Gpu Real')['warnings'])
-
-            # requireProxy: only a system proxy, or a TUN that carries the route to the internet without IPv6 going around it,
-            # counts; PAC alone (the script may say DIRECT), a mesh VPN like Tailscale and an IPv6 bypass are refused (409 NO_PROXY)
-            write_profile('Need Proxy', dict(seed=92929, platform='windows', brand='Chrome', timezone='UTC', lang='en-US', requireProxy=True))
-            assert '没有检测到系统代理、PAC 或 TUN' in refused(409, 'NO_PROXY', 'Need Proxy')['message']
-            set_net(synthetic_net(pac=True))
-            assert '只检测到 PAC 自动代理' in refused(409, 'NO_PROXY', 'Need Proxy')['message']
+            # The general warning names the reasons (fp.ps1 Get-FpDirectRisk): no proxy at all, a TUN that does not carry
+            # the route to the internet; an IPv6 bypass keeps its own warning only
+            pac = synthetic_net(pac=True)['PacUrl']
+            r_tailscale = 'TUN 网卡 Tailscale 没有接管访问外网的路由（例如 Tailscale、ZeroTier 只接管组网流量）'
+            assert '当前流量可能直连：没有检测到系统代理、PAC 或 TUN。' in svc.ok('launchProfile', 'Gpu Real')['warnings']
             set_net(synthetic_net(tuns=['Tailscale'], tun_route=False))
-            assert '检测到 TUN 网卡 Tailscale，但访问外网的路由不经过它' in refused(409, 'NO_PROXY', 'Need Proxy', {'check': True})['message']
+            assert f'当前流量可能直连：{r_tailscale}。' in svc.ok('launchProfile', 'Gpu Real')['warnings']
             set_net(synthetic_net(tuns=['Clash'], ipv6=['WLAN']))
-            assert 'IPv6 默认路由走网卡 WLAN' in refused(409, 'NO_PROXY', 'Need Proxy')['message']
-            set_net(synthetic_net(tuns=['Clash']))
-            svc.ok('launchProfile', 'Need Proxy')
-            set_net(synthetic_net(system=True, tuns=['Clash'], ipv6=['WLAN']))
-            svc.ok('launchProfile', 'Need Proxy')
+            warnings = svc.ok('launchProfile', 'Gpu Real')['warnings']
+            assert any('IPv6 默认路由走网卡 WLAN' in w for w in warnings) and not any('可能直连' in w for w in warnings), warnings
+
+            # requireProxy: a system proxy counts only when it covers HTTPS, has no PAC and no * bypass; a TUN only when it
+            # carries the route to the internet (checked) and IPv6 does not go around it. Anything else answers 409 NO_PROXY
+            # with every reason (fp.ps1 Get-FpDirectRisk), and nothing starts
+            write_profile('Need Proxy', dict(seed=92929, platform='windows', brand='Chrome', timezone='UTC', lang='en-US', requireProxy=True))
+            r_ipv6 = 'IPv6 默认路由走网卡 WLAN，没有经过 TUN：支持 IPv6 的网站会看到真实 IPv6。请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6'
+            r_pac = f'设置了 PAC 自动代理（{pac}）：Chromium 优先按 PAC 脚本决定，脚本可能对网站返回 DIRECT，手动代理只在取不到脚本时才用'
+            incomplete = {k: v for k, v in synthetic_net(system=True).items() if k not in ('ProxyHttps', 'ProxyBypassAll')}
+            for net_state, opts, reasons in (
+                    (synthetic_net(), (), ['没有检测到系统代理、PAC 或 TUN']),
+                    (synthetic_net(pac=True), (), [f'只有 PAC 自动代理（{pac}）：脚本可能对网站返回 DIRECT，代理软件没开、取不到脚本时 Chromium 也会直连']),
+                    (synthetic_net(tuns=['Tailscale'], tun_route=False), ({'check': True},), [r_tailscale]),
+                    (synthetic_net(tuns=['Clash'], ipv6=['WLAN']), (), [r_ipv6]),
+                    (synthetic_net(system=True, pac=True), (), [r_pac]),
+                    (synthetic_net(system=True, ProxyServer='http=127.0.0.1:7890'), (),
+                     ['系统代理（http=127.0.0.1:7890）只有按协议的条目，没有 https= 或 socks=：HTTPS 网站会直连']),
+                    (synthetic_net(system=True, ProxyServer='ftp=127.0.0.1:7890'), (),
+                     ['系统代理（ftp=127.0.0.1:7890）只有按协议的条目，没有 https= 或 socks=：HTTPS 网站会直连']),
+                    (synthetic_net(system=True, ProxyBypassAll=True), (), ['系统代理的例外列表里有 *：所有网站都不走代理']),
+                    (synthetic_net(tuns=['Clash'], tun_route=False, TunRouteError='Find-NetRoute 不可用'), (),
+                     ['无法确认 TUN 网卡 Clash 是否接管访问外网的路由（Find-NetRoute 不可用）']),
+                    (synthetic_net(system=True, pac=True, tuns=['Tailscale'], tun_route=False), (), [r_pac, r_tailscale]),
+                    (incomplete, (), ['网络摘要不完整，无法确认有没有代理'])):
+                set_net(net_state)
+                message = refused(409, 'NO_PROXY', 'Need Proxy', *opts)['message']
+                assert message == '按设置不打开：' + '；'.join(reasons), (net_state, message)
+            for net_state in (synthetic_net(tuns=['Clash']), synthetic_net(system=True, tuns=['Clash'], ipv6=['WLAN']),
+                              synthetic_net(system=True, ProxyServer='http=127.0.0.1:7890;socks=127.0.0.1:7891'),
+                              synthetic_net(system=True, ProxyServer='http=127.0.0.1:7890;https=127.0.0.1:7890'),
+                              synthetic_net(system=True, pac=True, tuns=['Clash'])):
+                set_net(net_state)
+                svc.ok('launchProfile', 'Need Proxy')
             set_net(None)
 
             # Pinned engines: not installed → ENGINE_MISSING (no fallback); manifest mismatch → ENGINE_MISMATCH;
@@ -1040,7 +1151,10 @@ def main():
             refused(409, 'ENGINE_MISMATCH', 'On Chromium')
             write_manifest(root, 'chromium', engine_id='chromium-privacy-150')
             refused(409, 'ENGINE_MISMATCH', 'On Chromium')
+            # Right id and size, but the original build has no recipe (tools\repair_canvas.py never builds it): still refused
             write_manifest(root, 'chromium')
+            refused(409, 'ENGINE_MISMATCH', 'On Chromium')
+            (root / 'chromium/fp-engine.json').unlink()
             warnings = svc.ok('launchProfile', 'On Chromium')['warnings']
             launch = last_launch()
             assert launch['FilePath'] == str(root / 'chromium/chrome.exe'), launch
@@ -1111,6 +1225,52 @@ def main():
             for name in [*weird, 'Odd Case', 'Nested']:
                 shutil.rmtree(root / 'profiles' / name)
             print('PASS: configs that are not JSON objects are flagged and never launched or rewritten; odd key case shows what the launcher uses; nested legacy values survive an update')
+
+            # ---------- hand-edited non-finite numbers; unreadable configs never echo the file ----------
+            # PS 5.1 reads bare NaN / Infinity and would write them back out: the list must stay strict JSON (Service.api
+            # parses like res.json()), the values count as invalid (null), and the export refuses them
+            (root / 'profiles/Hand NaN').mkdir()
+            (root / 'profiles/Hand NaN/fingerprint.json').write_text(
+                '{"seed": 77001, "platform": "windows", "brand": "Chrome", "timezone": "UTC", "lang": "en-US", "textContrast": NaN, '
+                '"textGamma": Infinity, "deviceMemory": -Infinity, "hardwareConcurrency": 8, "note": [NaN, 1, {"x": Infinity}]}', encoding='utf-8')
+            p = listed('Hand NaN')
+            assert (p['textContrast'], p['textGamma'], p['deviceMemory'], p['hardwareConcurrency']) == (None, None, None, 8), p
+            assert p['note'] == [None, 1, {'x': None}] and 'configError' not in p, p
+            err = svc.error(400, 'exportProfiles', ['Hand NaN'])
+            assert all(f in err['message'] for f in ('textContrast', 'textGamma', 'deviceMemory', 'note')), err
+            got = svc.ok('updateProfile', 'Hand NaN', {'group': '手改'})
+            assert got['group'] == '手改' and got['textContrast'] is None, got
+            stored = (root / 'profiles/Hand NaN/fingerprint.json').read_text('utf-8')
+            assert 'NaN' in stored and '"group"' in stored, 'the other hand-edited keys are kept as they are'
+            for field, bad in (('textContrast', 'NaN'), ('textGamma', 'Infinity'), ('deviceMemory', ' NaN ')):
+                assert set(svc.error(400, 'updateProfile', 'Shop[1]', {field: bad})['fields']) == {field}, (field, bad)
+            assert 'textContrast' not in config('Shop[1]')
+            shutil.rmtree(root / 'profiles/Hand NaN')
+            # A config with a syntax error and a legacy proxy with credentials: PS 5.1 puts the whole file into its parse
+            # error; no answer may carry it
+            (root / 'profiles/Legacy Pw').mkdir()
+            (root / 'profiles/Legacy Pw/fingerprint.json').write_text(
+                '{"seed": 77101, "platform": "windows" "proxy": "http://alice:S3CRET-PW@203.0.113.7:8080", "timezone": "UTC", "lang": "en-US"}',
+                encoding='utf-8')
+
+            def no_secret(value):
+                text = json.dumps(value, ensure_ascii=False)
+                assert 'S3CRET-PW' not in text and 'alice' not in text, text
+                return value
+            assert no_secret(listed('Legacy Pw'))['configError'], listed('Legacy Pw')
+            no_secret(svc.ok('listProfiles'))
+            for method, args, status in (('updateProfile', ('Legacy Pw', {'group': 'x'}), 400), ('updateProfile', ('Legacy Pw', {'lang': 'de-DE'}), 400),
+                                         ('exportProfiles', (['Legacy Pw'],), 400), ('launchProfile', ('Legacy Pw',), 400),
+                                         ('launchProfile', ('Legacy Pw', {'check': True}), 400)):
+                assert no_secret(svc.error(status, method, *args))['code'] == 'INVALID_CONFIG', (method, args)
+            for method, args in (('pinProfiles', (['Legacy Pw'], 'chromium')), ('updateProfiles', (['Legacy Pw'], {'group': 'g'}))):
+                res = no_secret(svc.ok(method, *args))
+                assert [f['name'] for f in res['failed']] == ['Legacy Pw'] and res['failed'][0]['code'] == 'INVALID_CONFIG', res
+            moved = no_secret(svc.ok('renameProfile', 'Legacy Pw', 'Legacy Pw 2'))
+            assert moved['configError'] and 'seed' not in moved, moved
+            shutil.rmtree(root / 'profiles/Legacy Pw 2')
+            print('PASS: hand-written NaN / Infinity show as invalid (null) without breaking the list, are refused by the export '
+                  'and by every number field; an unreadable config never echoes the file (no credentials in any answer)')
 
             # ---------- folders and settings ----------
             assert svc.ok('openProfileFolder', 'Shop[1]') == {'path': str(root / 'profiles/Shop[1]')}
@@ -1194,6 +1354,9 @@ def main():
             ops_check(svc, fx)
             import_check(svc, fx)
             api_parity_check(svc, fx)
+            name_rule_parity_check(svc)
+            network_rule_parity_check()
+            lang_rule_parity_check()
             ui_check(svc, root, config)
         finally:
             svc.stop()
@@ -1201,6 +1364,9 @@ def main():
                 print('\n'.join(svc.lines[-20:]))
         window_check(root, env, launches)
     recycle_bin_function_check()
+    alias_check()
+    case_check()
+    batch_identity_check()
     print('All UI service checks passed. No real browser profile was used.')
 
 
@@ -1220,7 +1386,8 @@ def ops_check(svc, fx):
     for name in ('..', '.', 'C:\\Windows', '..\\Ren', 'Ren/..', 'Ren.', 'Ren ', 'Nobody', 'Not A Profile', 'stray.txt', '', None, 5, ['Ren']):
         assert svc.error(404, 'renameProfile', name, 'Moved')['code'] == 'NOT_FOUND', name
     for new in ('', ' ', '.', '..', 'a/b', 'a\\b', 'C:\\Ren', '..\\Moved', 'con', 'NUL.txt', 'x' * 65, ' Moved', 'Moved ', 'Moved.',
-                'a:b', 'a*b', 'a\tb', 'Shop\u0085A', 'Ren\u200b', 'Ren\u202e2', 5, None, ['Moved']):
+                'a:b', 'a*b', 'a\tb', 'Shop\u0085A', 'Ren\u200b', 'Ren\u202e2', 'Ren\u034f', 'Ren\ufe0f', 'Ren\u3164', 'Re\u00a0n',
+                'Re\u3000n', 'Ren\U000e0041', 'Ren\U000e0001', 'Ren\U0001d173', 'Re\u0301n', 5, None, ['Moved']):
         err = svc.error(400, 'renameProfile', 'Ren', new)
         assert err['code'] == 'INVALID_CONFIG' and set(err['fields']) == {'name'}, (new, err)
     # Taken by another profile, directory or file, whatever the case
@@ -1591,10 +1758,12 @@ def import_check(svc, fx):
             assert err['fields']['profiles[1].timezone'].startswith('第 2 条（Many）：'), err['fields']
             gpu = svc2.error(400, 'importProfiles', file_of({'name': 'Linux Gpu', 'config': {'seed': 83008, **BASE, 'platform': 'linux', 'gpu': 'real'}}))
             assert set(gpu['fields']) == {'profiles[0].gpu'}, gpu
-            # Names with control or invisible formatting characters (the launcher could never open them; look-alike names)
-            odd = svc2.error(400, 'importProfiles', file_of(*[{'name': n, 'config': {'seed': 83010 + i, **BASE}}
-                                                              for i, n in enumerate(('Shop\u0085A', 'Shop\u200b', '\u202eShop'))]))
-            assert set(odd['fields']) == {'profiles[0].name', 'profiles[1].name', 'profiles[2].name'}, odd
+            # Names with control or invisible formatting characters (the launcher could never open them; look-alike names),
+            # also outside the BMP (an import is checked by the service only), special spaces and names not in NFC
+            looks = ('Shop\u0085A', 'Shop\u200b', '\u202eShop', 'Shop\u034f', 'Shop\ufe0f', 'Shop\u3164', 'Sh\u00a0op', 'Sh\u3000op',
+                     'Shop\U000e0041', 'Shop\U000e0001', 'Shop\U0001d173', 'Cafe\u0301')
+            odd = svc2.error(400, 'importProfiles', file_of(*[{'name': n, 'config': {'seed': 83010 + i, **BASE}} for i, n in enumerate(looks)]))
+            assert set(odd['fields']) == {f'profiles[{i}].name' for i in range(len(looks))}, odd
             assert fx2.names() == [], 'a refused import created something'
 
             # ---- keep: a new install gets exactly the exported configs, key by key and in order ----
@@ -1690,7 +1859,8 @@ $node = $defs[0].Parent
 while ($node -and $node -isnot [System.Management.Automation.Language.IfStatementAst]) { $node = $node.Parent }
 "GUARD=$(if ($node) { $node.Clauses[0].Item1.Extent.Text })"
 . ([scriptblock]::Create($defs[0].Extent.Text))
-foreach ($case in @(@('UNC', '\\127.0.0.1\fp-no-such-share\profiles\x'), @('MISSING', $env:FP_MISSING), @('BIG', $env:FP_BIG))) {
+foreach ($case in @(@('UNC', '\\127.0.0.1\fp-no-such-share\profiles\x'), @('MISSING', $env:FP_MISSING), @('BIG', $env:FP_BIG),
+                    @('LOCKED', $env:FP_LOCKED))) {
     if (-not $case[1]) { continue }
     try { Move-FpToRecycleBin $case[1]; "$($case[0])=moved" } catch { "$($case[0])=$($_.Exception.Message)" }
 }
@@ -1700,6 +1870,62 @@ $from = @(foreach ($item in @((New-Object -ComObject Shell.Application).Namespac
 })
 "BINNED=$(@($from | Where-Object { $_ -and $_.StartsWith($env:FP_ROOT, [StringComparison]::OrdinalIgnoreCase) }).Count)"
 '''
+
+# Move-FpToRecycleBin with a stand-in for the shell (FingerprintBrowser.FpRecycleBin defined first, so the real one is
+# never compiled or called): a shell failure says "nothing moved" only while the directory and its config are still there.
+FAKE_RECYCLE_PROBE = r'''
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+namespace FingerprintBrowser {
+    public static class FpRecycleBin {
+        public static string Recycle(string path) {
+            if (Environment.GetEnvironmentVariable("FP_FAKE_PARTIAL") == "1") File.Delete(Path.Combine(path, "fingerprint.json"));
+            var e = new InvalidOperationException("FAKE-REASON");
+            e.Data["FpHResult"] = unchecked((int)0x80270028);
+            throw e;
+        }
+    }
+}
+'@
+$tokens = $null
+$problems = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:FP_UI, [ref]$tokens, [ref]$problems)
+$defs = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Move-FpToRecycleBin' }, $true))
+. ([scriptblock]::Create($defs[0].Extent.Text))
+foreach ($partial in '0', '1') {
+    $env:FP_FAKE_PARTIAL = $partial
+    try { Move-FpToRecycleBin $env:FP_FAKE; "FAKE$partial=moved" } catch { "FAKE$partial=$($_.Exception.Message)" }
+}
+'''
+
+
+def lock_tree(directory):
+    """Hold every file under `directory` open without sharing and every directory without FILE_SHARE_DELETE (like a
+    running browser and more): nothing in it can be renamed, moved or deleted until the handles are closed."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handles = []
+
+    def release():
+        for h in handles:
+            k32.CloseHandle(h)
+        handles.clear()
+    try:
+        for d, _, files in os.walk(directory):
+            for path, share, flags in [*((os.path.join(d, f), 0, 0x80) for f in files), (d, 0x1 | 0x2, 0x02000000)]:
+                h = k32.CreateFileW(path, 0x80000000, share, None, 3, flags, None)  # GENERIC_READ, OPEN_EXISTING
+                assert h != wintypes.HANDLE(-1).value, (path, ctypes.WinError(ctypes.get_last_error()))
+                handles.append(h)
+    except BaseException:
+        release()
+        raise
+    return release
 
 
 def sparse_file(path, size):
@@ -1743,21 +1969,38 @@ def recycle_bin_function_check():
     recycle bin (a network path) and a missing directory; and a profile directory the shell cannot put into the recycle bin
     is refused with every file left in place, instead of being deleted for good (the shell silently switches to a permanent
     delete then). The directory holds a sparse file larger than the whole volume, so no recycle bin can take it; it uses no
-    disk space. Nothing reaches the recycle bin."""
+    disk space. A profile whose files are in use (held open by this test, after checking that the directory really cannot
+    be renamed) fails as a whole with a readable reason. Nothing reaches the recycle bin."""
     import shutil as _shutil
     with tempfile.TemporaryDirectory(prefix='fp-recycle-probe-') as d:
         root = Path(d).resolve()
-        probe, missing, big = root / 'probe.ps1', root / 'no such profile', root / 'Big'
+        probe, missing, big, locked = root / 'probe.ps1', root / 'no such profile', root / 'Big', root / 'Locked'
         probe.write_text(RECYCLE_PROBE, encoding='utf-8-sig')
         (big / 'data/Default').mkdir(parents=True)
         (big / 'fingerprint.json').write_text('{"seed": 1}', encoding='utf-8')
         (big / 'data/Default/Cookies').write_bytes(b'cookie jar')
         size = _shutil.disk_usage(root).total + (1 << 30)
         sparse = sparse_file(big / 'data/Default/huge.bin', size)
-        env = os.environ | {'FP_UI': str(SOURCE / 'fp-ui.ps1'), 'FP_MISSING': str(missing), 'FP_BIG': str(big) if sparse else '',
-                            'FP_ROOT': str(root)}
-        result = subprocess.run([PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(probe)], capture_output=True, timeout=300,
-                                env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+        (locked / 'data/Default').mkdir(parents=True)
+        (locked / 'fingerprint.json').write_text('{"seed": 2}', encoding='utf-8')
+        (locked / 'data/lockfile').write_bytes(b'')
+        (locked / 'data/Default/Cookies').write_bytes(b'cookie jar')
+        release = lock_tree(locked)
+        try:
+            # Only hand the shell a directory nobody can move: if a plain rename gets through, the case is not run
+            try:
+                os.rename(locked, root / 'Locked moved')
+            except PermissionError:
+                in_use = True
+            else:
+                os.rename(root / 'Locked moved', locked)
+                in_use = False
+            env = os.environ | {'FP_UI': str(SOURCE / 'fp-ui.ps1'), 'FP_MISSING': str(missing), 'FP_BIG': str(big) if sparse else '',
+                                'FP_LOCKED': str(locked) if in_use else '', 'FP_ROOT': str(root)}
+            result = subprocess.run([PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(probe)], capture_output=True, timeout=300,
+                                    env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+        finally:
+            release()
         out = dict(line.split('=', 1) for line in result.stdout.decode('oem', errors='replace').splitlines() if '=' in line)
         assert result.returncode == 0, (result.stdout + result.stderr).decode('oem', errors='replace')
         assert out['DEFS'] == '1' and out['GUARD'] == '-not (Get-Command Move-FpToRecycleBin -ErrorAction SilentlyContinue)', out
@@ -1768,11 +2011,244 @@ def recycle_bin_function_check():
             assert '放不进回收站' in out['BIG'] and '没有删除' in out['BIG'], out
         else:
             print('SKIP: the temp volume has no sparse files; the too-big-for-the-recycle-bin case was not run')
+        if in_use:
+            # Files in use: the shell moves nothing; the reason is readable (no PowerShell wrapper, no bare HRESULT)
+            assert out['LOCKED'] == '环境目录里有文件正被其他程序使用（浏览器可能还没完全退出），没有移动任何文件，请稍后再试', out
+            assert (locked / 'fingerprint.json').read_text('utf-8') == '{"seed": 2}' and (locked / 'data/Default/Cookies').read_bytes() == b'cookie jar'
+            assert sorted(p.name for p in root.iterdir()) == ['Big', 'Locked', 'probe.ps1'], 'something was moved'
+        else:
+            print('SKIP: the test could not lock a directory; the files-in-use case was not run')
         assert '没有回收站' in out['UNC'] and '找不到目录' in out['MISSING'], out
         assert not missing.exists() and out['BINNED'] == '0', out
+        # The shell's failure says "nothing moved" only while the directory and its config are still there (a stand-in
+        # for the shell: the real one is never called here)
+        fake = root / 'Fake'
+        fake.mkdir()
+        (fake / 'fingerprint.json').write_text('{"seed": 3}', encoding='utf-8')
+        (root / 'fake.ps1').write_text(FAKE_RECYCLE_PROBE, encoding='utf-8-sig')
+        result = subprocess.run([PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(root / 'fake.ps1')], capture_output=True,
+                                timeout=300, env=os.environ | {'FP_UI': str(SOURCE / 'fp-ui.ps1'), 'FP_FAKE': str(fake)},
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        out = dict(line.split('=', 1) for line in result.stdout.decode('oem', errors='replace').splitlines() if '=' in line)
+        assert result.returncode == 0, (result.stdout + result.stderr).decode('oem', errors='replace')
+        assert out['FAKE0'] == 'FAKE-REASON', out
+        assert out['FAKE1'] == f'「{fake}」没有完整移到回收站（0x80270028），请到回收站和环境目录里查看。', out
     print('PASS: the real Move-FpToRecycleBin is defined only when missing, refuses paths without a recycle bin and missing '
           'directories, and refuses (deleting nothing) a profile the shell would have deleted for good because it does not fit '
-          'into the recycle bin; nothing reached the recycle bin')
+          'into the recycle bin, or whose files are in use (with a readable reason); it says nothing moved only when the '
+          'directory is intact; nothing reached the recycle bin')
+
+
+def long_path(path):
+    """A \\\\?\\ path: names ending in a dot or a space reach the disk as they are (Win32 paths drop those)."""
+    return '\\\\?\\' + str(path)
+
+
+def write_raw_profile(profiles, name, cfg):
+    os.mkdir(long_path(profiles / name))
+    with open(long_path(profiles / name / 'fingerprint.json'), 'w', encoding='utf-8') as f:
+        f.write(json.dumps(cfg))
+
+
+def raw_seed(profiles, name):
+    with open(long_path(profiles / name / 'fingerprint.json'), encoding='utf-8-sig') as f:
+        return json.load(f)['seed']
+
+
+def start_stand_in(root, tag, mode, procs):
+    """One STAND_IN process (appended to `procs` at once, so the caller can always stop it); returns (process, log)."""
+    script, log, ready = root / 'stand_in.py', root / f'stand-in-{tag}.log', root / f'stand-in-{tag}.ready'
+    if not script.exists():
+        script.write_text(STAND_IN, encoding='utf-8')
+    proc = subprocess.Popen([sys.executable, str(script), '--mode', mode, '--log', str(log), '--ready', str(ready)],
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    procs.append(proc)
+    for _ in range(300):
+        if ready.exists() and ready.read_text('utf-8').strip():
+            return proc, log
+        assert proc.poll() is None, f'stand-in {tag} exited with {proc.returncode}'
+        time.sleep(.1)
+    raise AssertionError(f'stand-in {tag} did not start')
+
+
+def alias_check():
+    """Directory names that do not survive a Win32 round trip ("Shop." and "Work ", made through \\\\?\\ paths) resolve to
+    their neighbours "Shop" / "Work" in every Win32 call: they are not listed, and recycling, renaming, closing and every
+    other call refuse them instead of acting on the neighbour."""
+    with tempfile.TemporaryDirectory(prefix='fp-ui alias #%测试-') as directory:
+        root = Path(directory).resolve()
+        make_install(root)
+        fx = Fixture(root)
+        seeds = {'Shop': 66001, 'Shop.': 66002, 'Work': 66003, 'Work ': 66004}
+        svc = None
+        try:
+            svc = Service(root, env_for(root))
+            # profiles removed while the interface is open: names are not found, a new profile makes it again
+            fx.profiles.rmdir()
+            assert svc.error(404, 'renameProfile', 'Shop', 'Moved')['code'] == 'NOT_FOUND'
+            assert [f['code'] for f in svc.ok('recycleProfiles', ['Shop'])['failed']] == ['NOT_FOUND']
+            assert svc.ok('createProfile', dict(name='First', seed='66000', **BASE))['name'] == 'First'
+            shutil.rmtree(fx.profiles / 'First')
+            for name, seed in seeds.items():
+                write_raw_profile(fx.profiles, name, dict(seed=seed, **BASE))
+            assert sorted(os.listdir(long_path(fx.profiles))) == sorted(seeds), os.listdir(long_path(fx.profiles))
+            # Every row reads its own config: no second "Shop" showing Shop's seed
+            assert {p['name']: p['seed'] for p in svc.ok('listProfiles')} == {'Shop': '66001', 'Work': '66003'}
+            assert svc.ok('listRunning') == []
+            for alias in ('Shop.', 'Work '):
+                res = svc.ok('recycleProfiles', [alias])
+                assert res['recycled'] == [] and [(f['name'], f['code']) for f in res['failed']] == [(alias, 'NOT_FOUND')], res
+                for method, args in (('renameProfile', (alias, 'Renamed')), ('updateProfile', (alias, {'group': 'g'})),
+                                     ('launchProfile', (alias,)), ('exportProfiles', ([alias],)), ('openProfileFolder', (alias,))):
+                    assert svc.error(404, method, *args)['code'] == 'NOT_FOUND', (method, args)
+                res = svc.ok('pinProfiles', [alias], 'chromium')
+                assert res['updated'] == [] and [f['code'] for f in res['failed']] == ['NOT_FOUND'], res
+                assert svc.ok('closeProfiles', [alias]) == {'closed': [], 'stillRunning': [], 'notRunning': [alias]}
+            assert not fx.lines('TEST_RECYCLED') and not fx.lines('TEST_LAUNCHES') and not fx.lines('TEST_OPENED')
+            assert {n: raw_seed(fx.profiles, n) for n in seeds} == seeds, 'a profile was changed through an alias'
+            # The real directories still work, and leave the odd ones where they are
+            assert svc.ok('recycleProfiles', ['Shop']) == {'recycled': ['Shop'], 'failed': []}
+            assert fx.lines('TEST_RECYCLED') == [str(fx.profiles / 'Shop')]
+            assert svc.ok('renameProfile', 'Work', 'Work 2')['seed'] == '66003'
+            assert sorted(os.listdir(long_path(fx.profiles))) == ['Shop.', 'Work ', 'Work 2'], os.listdir(long_path(fx.profiles))
+            assert (raw_seed(fx.profiles, 'Shop.'), raw_seed(fx.profiles, 'Work ')) == (66002, 66004)
+            assert [p['name'] for p in svc.ok('listProfiles')] == ['Work 2']
+        finally:
+            if svc:
+                svc.stop()
+            for name in ('Shop.', 'Work '):
+                shutil.rmtree(long_path(fx.profiles / name), ignore_errors=True)
+    print('PASS: directories whose names end in a dot or a space are not listed, and recycling, renaming, closing, pinning, '
+          'updating, exporting, launching and opening them are refused instead of acting on "Shop" / "Work"; a missing '
+          'profiles directory means "not found" and is made again by the next new profile')
+
+
+def case_check():
+    """A profiles directory with per-directory case sensitivity (fsutil setCaseSensitiveInfo, on this test's own temporary
+    directory only) holding "Shop" and "shop": neither name is resolved, because the running check and closing do not tell
+    case apart and would act on both; names taken in another case are refused for new profiles, batches, renames and imports."""
+    with tempfile.TemporaryDirectory(prefix='fp-ui case #%测试-') as directory:
+        root = Path(directory).resolve()
+        make_install(root)
+        fx = Fixture(root)
+        fx.profiles.mkdir()
+        r = subprocess.run(['fsutil', 'file', 'setCaseSensitiveInfo', str(fx.profiles), 'enable'], capture_output=True, timeout=60,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        (fx.profiles / 'Probe').mkdir()
+        sensitive = r.returncode == 0 and not (fx.profiles / 'probe').exists()
+        (fx.profiles / 'Probe').rmdir()
+        if not sensitive:
+            print('SKIP: per-directory case sensitivity is not available; the Shop / shop case was not run')
+            return
+        fx.write('Shop', dict(seed=67001, **BASE))
+        fx.write('shop', dict(seed=67002, **BASE))
+        fx.write('Work', dict(seed=67003, **BASE))
+        assert set(fx.names()) == {'Shop', 'shop', 'Work'}, fx.names()
+        stored = {n: fx.raw(n) for n in ('Shop', 'shop')}
+        svc, stand_ins = None, []
+        try:
+            svc = Service(root, env_for(root))
+            assert {p['name']: p['seed'] for p in svc.ok('listProfiles')} == {'Shop': '67001', 'shop': '67002', 'Work': '67003'}
+            for name in ('Shop', 'shop', 'SHOP'):
+                res = svc.ok('recycleProfiles', [name])
+                assert res['recycled'] == [] and res['failed'][0]['code'] == 'NOT_FOUND' and '名称有歧义' in res['failed'][0]['message'], res
+                for method, args in (('renameProfile', (name, 'Other')), ('updateProfile', (name, {'group': 'g'})),
+                                     ('launchProfile', (name,)), ('exportProfiles', ([name],)), ('openProfileFolder', (name,))):
+                    assert '名称有歧义' in svc.error(404, method, *args)['message'], (method, args)
+            # Both browsers are running (stand-ins of this test): closing either name posts nothing to any of them
+            for tag, name in (('upper', 'Shop'), ('lower', 'shop')):
+                proc, log = start_stand_in(root, tag, 'ignore', stand_ins)
+                proc.profile, proc.log = name, log
+            fx.processes(*(f'{p.pid}|"{fx.chrome}" --user-data-dir="{fx.profiles / p.profile / "data"}" --no-first-run' for p in stand_ins))
+            for name in ('shop', 'Shop'):
+                assert svc.ok('closeProfiles', [name], {'timeoutMs': 1000}) == {'closed': [], 'stillRunning': [], 'notRunning': [name]}
+            assert all(lines(p.log) == [] and p.poll() is None for p in stand_ins), 'WM_CLOSE reached a browser of the other directory'
+            fx.processes()
+            assert not fx.lines('TEST_RECYCLED') and not fx.lines('TEST_LAUNCHES') and not fx.lines('TEST_OPENED')
+            assert {n: fx.raw(n) for n in stored} == stored, 'a profile was changed through the other name'
+            # Taken in another case: a new profile, a batch name, a rename target; an import skips or renames it
+            assert svc.error(400, 'createProfile', dict(name='SHOP', seed='67010', **BASE))['fields'] == {'name': '已有同名环境'}
+            assert svc.error(400, 'renameProfile', 'Work', 'sHoP')['fields'] == {'name': '已有同名环境'}
+            fx.write('batch1', dict(seed=67004, **BASE))
+            err = svc.error(400, 'createProfiles', dict(timezone='UTC', lang='en-US'), {'count': 1, 'namePrefix': 'BATCH'})
+            assert '已有同名环境' in err['fields']['namePrefix'], err
+            text = json.dumps({'format': 'fingerprint-browser.profiles', 'version': 1, 'exportedAt': 1, 'engine': {'id': None, 'version': None},
+                               'profiles': [{'name': 'SHOP', 'config': dict(seed=67020, **BASE)}]})
+            assert svc.ok('importProfiles', text, {'onConflict': 'skip'}) == {'created': [], 'skipped': ['SHOP'], 'failed': []}
+            assert [p['name'] for p in svc.ok('importProfiles', text, {'onConflict': 'rename'})['created']] == ['SHOP (2)']
+            # A name with exactly one directory in any case still resolves
+            assert svc.ok('renameProfile', 'WORK', 'Work 2')['name'] == 'Work 2'
+            assert set(fx.names()) == {'Shop', 'shop', 'Work 2', 'batch1', 'SHOP (2)'}, fx.names()
+        finally:
+            for proc in stand_ins:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(10)
+            if svc:
+                svc.stop()
+    print('PASS: with case-sensitive profiles, "Shop" / "shop" are refused as ambiguous (recycling, renaming, closing: no '
+          'WM_CLOSE to either browser), and names taken in another case are refused for new profiles, batches, renames and imports')
+
+
+# Profiles that take the first FILLERS cells of the 61 x 21 text parameter grid (in New-TextParams order).
+FILLERS = 400
+
+
+def read_ops(proc):
+    """Read operations a process has done so far (GetProcessIoCounters): every file read counts."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ulonglong) for n in ('reads', 'writes', 'others', 'read_bytes', 'write_bytes', 'other_bytes')]
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.GetProcessIoCounters.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters)]
+    c = Counters()
+    assert k32.GetProcessIoCounters(int(proc._handle), ctypes.byref(c)), ctypes.WinError(ctypes.get_last_error())
+    return c.reads
+
+
+def batch_identity_check():
+    """createProfiles and importProfiles (regenerate) read the other profiles once per batch, not once per new profile, and
+    pick the same text parameters as reading them again before each one: with the first 400 pairs of the grid taken in one
+    block, 20 new profiles get 20 different pairs, none of them taken. The service's own read operations are counted
+    against one listEngines (which reads every config once)."""
+    with tempfile.TemporaryDirectory(prefix='fp-ui batch #%测试-') as directory:
+        root = Path(directory).resolve()
+        make_install(root)
+        fx = Fixture(root)
+        taken = {(CONTRAST[k % len(CONTRAST)], GAMMA[k // len(CONTRAST)]) for k in range(FILLERS)}
+        for k, (c, g) in enumerate(sorted(taken)):
+            fx.write(f'Filler {k:03d}', {'seed': 990001 + k, 'textContrast': c, 'textGamma': g})
+        svc = None
+        try:
+            svc = Service(root, env_for(root))
+            before = read_ops(svc.proc)
+            svc.ok('listEngines')
+            once = read_ops(svc.proc) - before
+            assert once >= FILLERS, once
+            entries = [{'name': f'Imported {i:02d}', 'config': {'seed': 68000 + i, **BASE}} for i in range(1, 21)]
+            text = json.dumps({'format': 'fingerprint-browser.profiles', 'version': 1, 'exportedAt': 1,
+                               'engine': {'id': None, 'version': None}, 'profiles': entries})
+            for method, args, names in (
+                    ('createProfiles', (dict(timezone='UTC', lang='en-US'), {'count': 20, 'namePrefix': 'Batch '}), [f'Batch {i:02d}' for i in range(1, 21)]),
+                    ('importProfiles', (text, {'identity': 'regenerate'}), [e['name'] for e in entries])):
+                before = read_ops(svc.proc)
+                res = svc.ok(method, *args)
+                ops = read_ops(svc.proc) - before
+                assert [p['name'] for p in res['created']] == names and res['failed'] == [], res
+                check_new_identities(root, names)
+                pairs = [(fx.config(n)['textContrast'], fx.config(n)['textGamma']) for n in names]
+                assert len(set(pairs)) == len(pairs) and not set(pairs) & taken, (method, pairs)
+                taken |= set(pairs)
+                # Reading every profile again for each new one would be about 20 times `once`
+                assert ops < 4 * once, (method, ops, once)
+        finally:
+            if svc:
+                svc.stop()
+    print(f'PASS: createProfiles / importProfiles (regenerate) read the {FILLERS} other profiles once per batch and still give '
+          '20 new profiles 20 different free text parameter pairs, exactly as reading them again before each one would')
+
 
 def window_check(root, env, launches):
     """fp.ps1 -Ui opens one --app window with the current engine and a separate ui-data, and exits when it closes."""
@@ -1959,7 +2435,305 @@ def api_parity_check(svc, fx):
           'the same payload shapes, error codes and field names on the mock and the service')
 
 
+NAME_RUNNER = r'''
+'use strict';
+const fs = require('fs'), path = require('path'), vm = require('vm');
+const [dir, namesFile] = process.argv.slice(2);
+global.window = global;
+vm.runInThisContext(fs.readFileSync(path.join(dir, 'rules.js'), 'utf8'), { filename: 'rules.js' });
+const names = JSON.parse(fs.readFileSync(namesFile, 'utf8'));
+process.stdout.write(JSON.stringify(names.map((n) => global.FP.rules.name(n))));
+'''
+
+
+def name_rule_parity_check(svc):
+    """ui/js/rules.js name() and the service (Get-UiNameError) accept and refuse the same names (run in node when available)."""
+    node = shutil.which('node')
+    if not node:
+        print('SKIP: name rule parity (node not found)')
+        return
+    names = [n for n, _ in BAD_NAMES] + GOOD_NAMES + ['Plain Name', 'a/b', ' Shop', 'Shop.', 'con', 'x' * 65, '\u2028', 'Shop\u0085']
+    with tempfile.TemporaryDirectory(prefix='fp-names-') as d:
+        names_file, runner = Path(d) / 'names.json', Path(d) / 'runner.js'
+        names_file.write_text(json.dumps(names), encoding='utf-8')
+        runner.write_text(NAME_RUNNER, encoding='utf-8')
+        r = subprocess.run([node, str(runner), str(SOURCE / 'ui/js'), str(names_file)], capture_output=True, timeout=120)
+        assert r.returncode == 0, r.stderr.decode('utf-8', 'replace')
+        interface = json.loads(r.stdout.decode('utf-8'))
+    for name, ui in zip(names, interface):
+        # seed '0' is always refused, so nothing is created; the name is refused when it shows up in fields
+        service = svc.error(400, 'createProfile', {**BASE, 'name': name, 'seed': '0'})['fields'].get('name', '')
+        assert service == ui, (ascii(name), service, ui)
+    print(f'PASS: ui/js/rules.js and the service accept and refuse the same {len(names)} names with the same message (code points '
+          'outside the BMP, Default_Ignorable, special spaces, NFC)')
+
+
+# The functions under test, taken out of fp.ps1 / fp-ui.ps1 by the parser and defined on their own (the scripts' other
+# code does not run): Get-FpDefinitions <file> <function names> <variable names> returns their text.
+DEFINITIONS_PS = r'''
+$ErrorActionPreference = 'Stop'
+function Get-FpDefinitions([string]$File, [string[]]$Functions, [string[]]$Variables) {
+    $tokens = $null
+    $problems = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($File, [ref]$tokens, [ref]$problems)
+    if ($problems.Count) { throw "$File does not parse" }
+    $defs = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
+    $sets = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] }, $true))
+    $text = @()
+    foreach ($name in $Functions) {
+        $found = @($defs | Where-Object { $_.Name -eq $name })
+        if ($found.Count -ne 1) { throw "function $name is defined $($found.Count) times in $File" }
+        $text += $found[0].Extent.Text
+    }
+    foreach ($name in $Variables) {
+        $found = @($sets | Where-Object { $_.Left.VariablePath.UserPath -eq $name })
+        if ($found.Count -ne 1) { throw "`$$name is assigned $($found.Count) times in $File" }
+        $text += $found[0].Extent.Text
+    }
+    return $text -join "`n"
+}
+'''
+
+NETWORK_PROBE = DEFINITIONS_PS + r'''
+. ([scriptblock]::Create((Get-FpDefinitions $env:FP_LAUNCHER @('Get-FpDirectRisk', 'Get-FpRequireProxyBlock', 'Get-ConsistencyWarnings') @('FpRiskText'))))
+. ([scriptblock]::Create((Get-FpDefinitions $env:FP_SERVICE @('ConvertTo-UiNetwork') @())))
+$results = foreach ($n in (Get-Content -LiteralPath $env:FP_IN -Raw -Encoding UTF8 | ConvertFrom-Json)) {
+    [pscustomobject]@{
+        risk     = [string[]]@(Get-FpDirectRisk $n)
+        block    = [string](Get-FpRequireProxyBlock $n)
+        warnings = [string[]]@(Get-ConsistencyWarnings ([pscustomobject]@{}) $n)
+        network  = (ConvertTo-UiNetwork $n)
+    }
+}
+[IO.File]::WriteAllText($env:FP_OUT, (ConvertTo-Json -Depth 10 -InputObject @($results)), (New-Object Text.UTF8Encoding $false))
+'''
+
+NETWORK_RUNNER = r'''
+'use strict';
+const fs = require('fs'), path = require('path'), vm = require('vm');
+const [dir, inFile] = process.argv.slice(2);
+const store = {};
+global.window = global;
+global.localStorage = { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); } };
+for (const f of ['rules.js', 'mock-api.js', 'util.js']) vm.runInThisContext(fs.readFileSync(path.join(dir, f), 'utf8'), { filename: f });
+const FP = global.FP;
+FP.state = {};
+const nets = JSON.parse(fs.readFileSync(inFile, 'utf8'));
+const keys = (o) => (o && typeof o === 'object' && !Array.isArray(o) ? Object.fromEntries(Object.keys(o).sort().map((k) => [k, keys(o[k])])) : null);
+const presets = {};
+for (const name of ['default', 'tailscale', 'pac', 'proxy-pac', 'http-only', 'route-error', 'none']) presets[name] = keys(FP.mock.useNetwork(name));
+process.stdout.write(JSON.stringify({
+  results: nets.map((n) => ({ risk: FP.directRisk(n), block: FP.requireProxyBlock(n),
+    warnings: FP.networkWarnings(n).map((w) => ({ id: w.id, text: w.text })) })),
+  presets,
+}));
+'''
+
+# The reasons of the network rule (contract A), word for word; {} are filled in as in direct_risk()
+RISK_TEXT = {
+    'R1': '设置了 PAC 自动代理（{}）：Chromium 优先按 PAC 脚本决定，脚本可能对网站返回 DIRECT，手动代理只在取不到脚本时才用',
+    'R2': '只有 PAC 自动代理（{}）：脚本可能对网站返回 DIRECT，代理软件没开、取不到脚本时 Chromium 也会直连',
+    'R3': '系统代理（{}）只有按协议的条目，没有 https= 或 socks=：HTTPS 网站会直连',
+    'R4': '系统代理的例外列表里有 *：所有网站都不走代理',
+    'R5': 'TUN 网卡 {} 没有接管访问外网的路由（例如 Tailscale、ZeroTier 只接管组网流量）',
+    'R5b': '无法确认 TUN 网卡 {} 是否接管访问外网的路由（{}）',
+    'R6': 'IPv6 默认路由走网卡 {}，没有经过 TUN：支持 IPv6 的网站会看到真实 IPv6。请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6',
+    'R7': '没有检测到系统代理、PAC 或 TUN',
+    'R8': '网络摘要不完整，无法确认有没有代理',
+}
+
+
+def direct_risk(n):
+    """Python replica of the network rule (fp.ps1 Get-FpDirectRisk, ui/js/util.js FP.directRisk): the reasons traffic may
+    go out directly for a summary, [] when a system proxy or a TUN covers it."""
+    if not all(k in n for k in ('ProxyHttps', 'ProxyBypassAll', 'TunRoute')):
+        return [RISK_TEXT['R8']]
+    pac = (n.get('PacUrl') or '').strip()
+    tuns = [t for t in n.get('TunAdapters') or [] if t]
+    error = n.get('TunRouteError') or ''
+    proxy_ok = n['SystemProxy'] is True and n['ProxyHttps'] is True and not pac and n['ProxyBypassAll'] is not True
+    tun_ok = bool(tuns) and n['TunRoute'] is True and n.get('Ipv6Bypass') is not True and not error
+    if proxy_ok or tun_ok:
+        return []
+    out = []
+    if n['SystemProxy'] is True:
+        if pac:
+            out.append(RISK_TEXT['R1'].format(pac))
+        elif n['ProxyHttps'] is not True:
+            out.append(RISK_TEXT['R3'].format(n['ProxyServer']))
+        elif n['ProxyBypassAll'] is True:
+            out.append(RISK_TEXT['R4'])
+    if tuns:
+        if error:
+            out.append(RISK_TEXT['R5b'].format(', '.join(tuns), error))
+        elif n['TunRoute'] is not True:
+            out.append(RISK_TEXT['R5'].format(', '.join(tuns)))
+        elif n.get('Ipv6Bypass') is True:
+            out.append(RISK_TEXT['R6'].format(', '.join(n.get('Ipv6Nics') or [])))
+    if n['SystemProxy'] is not True and pac:
+        out.append(RISK_TEXT['R2'].format(pac))
+    return out or [RISK_TEXT['R7']]
+
+
+def network_summaries():
+    """Network summaries shaped like Get-FpNetworkSummary's: system proxy (one proxy for everything, per protocol with or
+    without https= / socks=, * bypass), PAC (with blanks around it), TUN (one or two, routed or not, route error, IPv6
+    bypass, which is only checked with a TUN) and automatic detection; then summaries that lack a field."""
+    import itertools
+    servers = ['127.0.0.1:7890', 'http=127.0.0.1:7890', 'http=127.0.0.1:7890;socks=127.0.0.1:7891', 'http=h:1;https=h:1', ' HTTPS =h:1',
+               'ftp=h:1', 'SOCKS=h:1']
+    tun_cases = [([], False, '', [])] + list(itertools.product((['Clash'], ['Tailscale', 'Wintun']), (False, True),
+                                                                ('', 'Find-NetRoute 不可用'), ([], ['WLAN', 'Ethernet'])))
+    out = []
+    for system, server, bypass, pac, auto in itertools.product((False, True), servers, (False, True),
+                                                               ('', 'http://127.0.0.1/proxy.pac', '  http://x/p.pac  '), (None, True)):
+        if not system and (server != servers[0] or bypass):
+            continue
+        n = synthetic_net(system=system, ProxyServer=server if system else '', ProxyBypassAll=system and bypass, Pac=bool(pac.strip()),
+                          PacUrl=pac, AutoDetect=auto)
+        for tuns, route, error, v6 in tun_cases:
+            out.append(n | {'TunAdapters': list(tuns), 'TunRoute': route, 'TunRouteError': error, 'Ipv6Bypass': bool(v6),
+                            'Ipv6Nics': list(v6), 'HasProxyOrTun': bool(system or pac.strip() or tuns)})
+    for drop in (('ProxyHttps',), ('ProxyBypassAll',), ('TunRoute',), ('ProxyHttps', 'ProxyBypassAll', 'TunRoute'), ('TunRouteError',)):
+        for n in (out[0], out[len(out) // 2], out[-1]):
+            out.append({k: v for k, v in n.items() if k not in drop})
+    return out
+
+
+def network_rule_parity_check():
+    """The network rule on both sides, word for word (contract A): for every synthetic summary, fp.ps1 Get-FpDirectRisk,
+    Get-FpRequireProxyBlock and the direct-traffic warning of Get-ConsistencyWarnings equal the Python replica, and
+    ui/js/util.js FP.directRisk / FP.requireProxyBlock / FP.networkWarnings on the shape fp-ui.ps1 ConvertTo-UiNetwork makes of
+    it give the same texts (IPv6 and socks= warnings on the same summaries); the shape has the same keys as every network
+    preset of mock-api.js."""
+    node = shutil.which('node')
+    if not node:
+        print('SKIP: network rule parity (node not found)')
+        return
+    nets = network_summaries()
+    with tempfile.TemporaryDirectory(prefix='fp-net-rule-') as d:
+        d = Path(d)
+        (d / 'in.json').write_text(json.dumps(nets, ensure_ascii=False), encoding='utf-8')
+        (d / 'probe.ps1').write_text(NETWORK_PROBE, encoding='utf-8-sig')
+        env = os.environ | {'FP_LAUNCHER': str(SOURCE / 'fp.ps1'), 'FP_SERVICE': str(SOURCE / 'fp-ui.ps1'), 'FP_IN': str(d / 'in.json'),
+                            'FP_OUT': str(d / 'out.json')}
+        r = subprocess.run([PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(d / 'probe.ps1')], capture_output=True, env=env,
+                           timeout=600, creationflags=subprocess.CREATE_NO_WINDOW)
+        assert r.returncode == 0, (r.stdout + r.stderr).decode('oem', 'replace')
+        launcher = json.loads((d / 'out.json').read_text('utf-8-sig'))
+        (d / 'shapes.json').write_text(json.dumps([x['network'] for x in launcher], ensure_ascii=False), encoding='utf-8')
+        (d / 'runner.js').write_text(NETWORK_RUNNER, encoding='utf-8')
+        r = subprocess.run([node, str(d / 'runner.js'), str(SOURCE / 'ui/js'), str(d / 'shapes.json')], capture_output=True, timeout=120)
+        assert r.returncode == 0, r.stderr.decode('utf-8', 'replace')
+        interface = json.loads(r.stdout.decode('utf-8'))
+    assert len(launcher) == len(interface['results']) == len(nets)
+
+    def as_list(v):
+        return [] if v is None else [v] if isinstance(v, str) else v
+
+    def keys(o):
+        return {k: keys(v) for k, v in sorted(o.items())} if isinstance(o, dict) else None
+    shape = keys({k: v for k, v in launcher[0]['network'].items() if k != 'checkedAt'})
+    seen = set()
+    for n, ps, ui in zip(nets, launcher, interface['results']):
+        expected = direct_risk(n)
+        seen.update(k for k, t in RISK_TEXT.items() for e in expected if e.startswith(t.split('{}')[0]))
+        warnings = as_list(ps['warnings'])
+        direct = [r for r in expected if not r.startswith(RISK_TEXT['R6'].split('{}')[0])]
+        assert as_list(ps['risk']) == ui['risk'] == expected, (n, ps['risk'], ui['risk'], expected)
+        assert ps['block'] == ui['block'] == ('按设置不打开：' + '；'.join(expected) if expected else ''), (n, ps['block'], ui['block'])
+        assert [w for w in warnings if w.startswith('当前流量可能直连')] == [w['text'] for w in ui['warnings'] if w['id'] == 'direct'] == \
+            (['当前流量可能直连：' + '；'.join(direct) + '。'] if direct else []), (n, warnings, ui['warnings'])
+        assert any(w.startswith('IPv6 默认路由走网卡') for w in warnings) == any(w['id'] == 'ipv6' for w in ui['warnings']), (n, warnings, ui)
+        assert any(w.startswith('系统代理含 socks=') for w in warnings) == any(w['id'] == 'socks' for w in ui['warnings']), (n, warnings, ui)
+        assert keys({k: v for k, v in ps['network'].items() if k != 'checkedAt'}) == shape, (n, ps['network'])
+        for field, name in (('ProxyHttps', 'coversHttps'), ('ProxyBypassAll', 'bypassAll')):
+            assert (ps['network']['systemProxy'][name] is None) == (field not in n), (n, ps['network'])
+        assert (ps['network']['tun']['routed'] is None) == ('TunRoute' not in n), (n, ps['network'])
+    assert seen == set(RISK_TEXT), sorted(seen)
+    for name, preset in interface['presets'].items():
+        assert {k: v for k, v in preset.items() if k != 'checkedAt'} == shape, (name, preset, shape)
+    print(f'PASS: network rule (contract A) word for word on {len(nets)} summaries: fp.ps1 Get-FpDirectRisk / Get-FpRequireProxyBlock / '
+          'the direct-traffic warning = the Python replica = util.js directRisk / requireProxyBlock / networkWarnings on the '
+          'ConvertTo-UiNetwork shape (null where the summary lacks a field); the shape matches every mock-api.js network preset')
+
+
+LANG_PROBE = DEFINITIONS_PS + r'''
+. ([scriptblock]::Create((Get-FpDefinitions $env:FP_LAUNCHER @('Get-FpLocales', 'Test-FpLang') @())))
+$values = Get-Content -LiteralPath $env:FP_VALUES -Raw -Encoding UTF8 | ConvertFrom-Json
+$out = [ordered]@{}
+foreach ($engine in $env:FP_ENGINES.Split('|')) { $out[$engine] = [string[]]@(foreach ($v in $values) { [string](Test-FpLang $v $engine) }) }
+[IO.File]::WriteAllText($env:FP_OUT, (ConvertTo-Json -Depth 5 -InputObject $out), (New-Object Text.UTF8Encoding $false))
+'''
+
+LANG_RUNNER = r'''
+'use strict';
+const fs = require('fs'), path = require('path'), vm = require('vm');
+const [dir, inFile] = process.argv.slice(2);
+global.window = global;
+vm.runInThisContext(fs.readFileSync(path.join(dir, 'rules.js'), 'utf8'), { filename: 'rules.js' });
+const { values, lists } = JSON.parse(fs.readFileSync(inFile, 'utf8'));
+process.stdout.write(JSON.stringify(lists.map((l) => values.map((v) => global.FP.rules.lang(v, l)))));
+'''
+
+LANG_VALUES = ['en', 'pt', 'zh', 'de', 'fil', 'xx', 'no', 'tl', 'ja', 'sr', 'EN', 'De', 'eN', 'PT', 'ZH', 'en-US', 'en-us', 'EN-US', 'En-Us',
+               'en-AU', 'en-GB', 'es-419', 'es-MX', 'es-ES', 'es', 'pt-BR', 'pt-AO', 'pt-br', 'pt-PT', 'pt-pt', 'zh-CN', 'zh-TW', 'zh-HK',
+               'zh-cn', 'ZH-CN', 'zh-Hant', 'zh-hant', 'zh-Hans', 'zh-Hant-TW', 'zh-Hant-HK', 'sr-Latn', 'sr-latn', 'sr-Latn-RS', 'sr-RS',
+               'de-CH', 'de-de', 'de-CH-1996', 'de-1996', 'en-POSIX', 'en-12', 'en-123', 'en-001', 'es-0419', 'en-USA', 'en-Latn-US',
+               'ca-ES-valencia', 'de-DE-x1', 'en-US-POSIX', 'zz-ZZ', 'ja-JP', 'ko-KR', 'nb-NO', 'fr-CA', 'iw', 'fil-PH', 'haw-US',
+               'yue-HK', 'abc', 'abcd', 'e', 'x-US', 'en_US', 'en US', '', 'en-', '-en', 'en--US', 'en-U', 'en-US-']
+
+
+def lang_rule_parity_check():
+    """The language rule on both sides (contract C): fp.ps1 Test-FpLang and ui/js/rules.js lang() accept and refuse the same
+    values for several language pack lists (the 150 kernel's, plus same-name packs like sr-Latn, and short lists); the
+    messages for script / three-part forms, letter case and a bare zh are the same apart from the launcher's「X」prefix."""
+    node = shutil.which('node')
+    if not node:
+        print('SKIP: language rule parity (node not found)')
+        return
+    lists = [sorted(LOCALES), sorted({*LOCALES, 'sr-Latn', 'zh-Hant', 'es-ES', 'pt', 'en', 'de-CH-1996'}), ['en-US'], ['zh-CN', 'zh-TW'], ['de']]
+    with tempfile.TemporaryDirectory(prefix='fp-lang-rule-') as d:
+        d = Path(d)
+        engines = []
+        for i, packs in enumerate(lists):
+            (d / f'engine{i}/locales').mkdir(parents=True)
+            for p in packs:
+                (d / f'engine{i}/locales/{p}.pak').write_bytes(b'')
+            engines.append(str(d / f'engine{i}'))
+        (d / 'values.json').write_text(json.dumps(LANG_VALUES), encoding='utf-8')
+        (d / 'probe.ps1').write_text(LANG_PROBE, encoding='utf-8-sig')
+        env = os.environ | {'FP_LAUNCHER': str(SOURCE / 'fp.ps1'), 'FP_VALUES': str(d / 'values.json'), 'FP_ENGINES': '|'.join(engines),
+                            'FP_OUT': str(d / 'out.json')}
+        r = subprocess.run([PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(d / 'probe.ps1')], capture_output=True, env=env,
+                           timeout=300, creationflags=subprocess.CREATE_NO_WINDOW)
+        assert r.returncode == 0, (r.stdout + r.stderr).decode('oem', 'replace')
+        launcher = json.loads((d / 'out.json').read_text('utf-8-sig'))
+        (d / 'in.json').write_text(json.dumps({'values': LANG_VALUES, 'lists': lists}), encoding='utf-8')
+        (d / 'runner.js').write_text(LANG_RUNNER, encoding='utf-8')
+        r = subprocess.run([node, str(d / 'runner.js'), str(SOURCE / 'ui/js'), str(d / 'in.json')], capture_output=True, timeout=120)
+        assert r.returncode == 0, r.stderr.decode('utf-8', 'replace')
+        interface = json.loads(r.stdout.decode('utf-8'))
+    accepted = shared = 0
+    for i, engine in enumerate(engines):
+        for value, ps, ui in zip(LANG_VALUES, launcher[engine], interface[i]):
+            assert bool(ps) == bool(ui), (lists[i][:3], value, ps, ui)
+            accepted += not ps
+            if ps and not ps.endswith('内核没有对应语言包，Intl 会回落到本机区域'):
+                assert ps == f'语言「{value}」{ui}', (value, ps, ui)
+                shared += 1
+    assert accepted and shared, (accepted, shared)
+    print(f'PASS: language rule (contract C): fp.ps1 Test-FpLang and rules.js lang() agree on {len(LANG_VALUES)} values x '
+          f'{len(lists)} language pack lists ({accepted} accepted), {shared} messages the same apart from the「X」prefix')
+
+
 CHROME = r'C:\Program Files\Google\Chrome\Application\chrome.exe'
+# The headless Chrome only reaches loopback: every other address goes to a dead proxy (loopback bypasses proxies), host
+# names do not resolve, and background networking (updates, sync, pings) is off
+CHROME_ISOLATE = ['--proxy-server=http://127.0.0.1:9', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+                  '--disable-background-networking', '--disable-component-update', '--disable-sync', '--no-pings',
+                  '--disable-domain-reliability', '--metrics-recording-only']
 
 
 def ui_check(svc, root, config):
@@ -1970,7 +2744,7 @@ def ui_check(svc, root, config):
     import websocket
     with tempfile.TemporaryDirectory(prefix='fp-ui-chrome-', ignore_cleanup_errors=True) as d:
         proc = subprocess.Popen([CHROME, '--headless=new', f'--user-data-dir={d}', '--no-first-run', '--no-default-browser-check',
-                                 '--disable-extensions', '--no-proxy-server', '--remote-debugging-address=127.0.0.1',
+                                 '--disable-extensions', *CHROME_ISOLATE, '--remote-debugging-address=127.0.0.1',
                                  '--remote-debugging-port=0', '--window-size=1440,900', 'about:blank'],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
         try:

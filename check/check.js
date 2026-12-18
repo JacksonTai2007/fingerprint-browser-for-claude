@@ -261,12 +261,14 @@
     if (canon === null) {
       return warn(`内核不认识预期时区「${want}」，网页看到的是 ${got}（${fmtOffset(nowOff)}）：时区悄悄回落到了本机`);
     }
-    if (canon === got) return ok(`时区 ${want} 已生效（内核写作 ${got}，是同一时区的别名）`);
+    // 只认别名：两个名字由浏览器规范化（canonicalZone）后相同。偏移相同但名字不同的时区（上海与新加坡、柏林与巴黎）
+    // 网页直接读 resolvedOptions().timeZone 就能看出来，不能按同一时区处理
+    if (canon === got || canonicalZone(got) === canon) return ok(`时区 ${want} 已生效（内核写作 ${got}，是同一时区的别名）`);
     const wantOffsets = zoneOffsets(want, times);
-    if (samples.length && wantOffsets && samples.every((s, k) => s.off === wantOffsets[k].off)) {
-      return ok(`网页看到 ${got}，与预期 ${want} 在 ${samples.length} 个日期的偏移都相同，按同一时区处理`);
-    }
     const wantNow = wantOffsets && wantOffsets.length ? wantOffsets[wantOffsets.length - 1].off : null;
+    if (samples.length && wantOffsets && samples.every((s, k) => s.off === wantOffsets[k].off)) {
+      return warn(`网页读到的时区名是 ${got}，与设置的 ${want} 不同（偏移相同，但网页能读到名字）：时区可能没有生效，回落到了本机`);
+    }
     return warn(`网页看到的时区是 ${got}（${fmtOffset(nowOff)}），预期 ${want}（${fmtOffset(wantNow)}）：时区没有生效，可能回落到了本机`);
   }
 
@@ -376,7 +378,10 @@
     const engineVersion = str(isObj(e.engine) && e.engine.version);
     const chromium = versions.find((b) => b.brand === 'Chromium');
     if (engineVersion && chromium && chromium.version !== engineVersion) {
-      return info(`完整版本 ${chromium.version} 不是内核的真实版本 ${engineVersion}（按种子或品牌生成）；可在编辑页改为“与内核一致”`);
+      // “与内核一致”只对 Chrome 品牌生效（启动器只在品牌为 Chrome 时传 --fingerprint-brand-version）
+      return info(str(e.brand) === 'Chrome'
+        ? `完整版本 ${chromium.version} 不是内核的真实版本 ${engineVersion}（按种子生成）；可在编辑页改为“与内核一致”`
+        : `完整版本 ${chromium.version} 不是内核的真实版本 ${engineVersion}：品牌不是 Chrome 时完整版本号由内核按种子生成，启动参数改不了`);
     }
     return ok(describe);
   }
@@ -447,6 +452,10 @@
       return warn(`声明 ${PLATFORMS[key] ? PLATFORMS[key].label : key}，WebGL 渲染器却带 Direct3D（Windows 专有）：${renderer}`);
     }
     if (e.gpu === 'real') return ok(`真实显卡：${renderer}`);
+    // Windows / macOS 按种子却没有预期档案：显卡档案表缺失或读不了（启动器照常启动并提醒），内核仍按种子伪装，只是没法比对
+    if (key === 'windows' || key === 'macos') {
+      return na(`没有预期的显卡档案（data\\gpu_profiles_150.json 缺失或读不了），无法比对；内核仍按种子伪装 WebGL，网页看到 ${renderer}`);
+    }
     return ok(`没有种子档案，WebGL 不伪装：${renderer}`);
   }
 

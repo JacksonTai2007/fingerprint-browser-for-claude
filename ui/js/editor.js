@@ -2,7 +2,10 @@
  * 新建 / 编辑环境整页表单，按 Windows 设置页的样式：基本信息是设置卡片，指纹分组是可展开的卡片
  * （收起时在右侧显示当前值），最下面是启动参数预览，底部是操作栏。
  * 规则与 fp.ps1 / fp-ui.ps1 一致：
- * - 编辑只提交改动过的键（值为 null 表示删除），其余键（包括旧的 proxy 等未知键）由启动器原样保留；
+ * - 编辑只提交改动过的键（值为 null 表示删除），其余键（包括旧的 proxy 等未知键）由启动器原样保留；打开表单本身不算改动；
+ * - 配置里手改出的无效值（gpu、fullVersion、engine、localProxy、requireProxy）不悄悄换成别的值：对应字段报错并显示原值，
+ *   用户明确选择之前不能保存，也不写进补丁；requireProxy 不是 false 的非布尔值按“没检测到代理就不打开”预选（偏安全），
+ *   写坏的本机代理不从原值里取端口（不会悄悄换成 127.0.0.1 上的另一个出口）；
  * - 配置里没有的 CPU 线程、文字渲染参数由启动器每次按种子派生，界面只显示、不写回；
  * - 换种子时，已保存的这两项按新种子重新生成，没保存的仍由启动器按新种子派生（Reset-IdentityFields）；
  * - 名称改了时先 renameProfile（移动环境目录，浏览器数据跟着走），再 updateProfile 保存其他修改；
@@ -54,6 +57,8 @@
   let derived = { hardwareConcurrency: null, textContrast: null, textGamma: null }; // 启动器按原种子派生的值
   let draft = null;
   let touched = { cpu: false, text: false, name: false }; // 用户亲手改过的分组，换种子时不再覆盖
+  let userSlots = new Set(); // 用户亲手动过的字段位置（mark 记下）：无效原值和网络设置只有动过才写进补丁
+  let invalid = {};          // 编辑：配置里无效的原值 { gpu?, fullVersion?, engine?, localProxy?, requireProxy? }（原样）
   let changed = false;       // 新建：用户改过表单
   let errors = {};
   let serverErrors = {};     // 接口返回的字段错误；用户改动该项之前一直显示
@@ -116,6 +121,8 @@
     choicesError = '';
     proxyCheck = null;
     touched = { cpu: false, text: false, name: false };
+    userSlots = new Set();
+    invalid = {};
     autoFocus = true;
     lastScroll = 0;
     lastFocus = null;
@@ -149,17 +156,54 @@
     Promise.resolve().then(() => FP.loadEngines(true)).then(() => { if (s === session) refresh(); }, () => { /* 只影响固定内核的版本和状态显示 */ });
   }
 
-  /** 配置里的网络设置 → 表单值；本机代理写坏了时尽量取出协议和端口 */
+  /**
+   * 配置里的网络设置 → 表单值。本机代理写坏了（不论什么类型）仍按本机代理显示，只取协议、不取端口：原值可能带账号密码或
+   * 指向别的主机，换成 127.0.0.1 上的同一个端口等于悄悄换了出口，要用户自己填。requireProxy 只有 false 或缺失才算跟随系统，
+   * 其他非布尔值（例如字符串 "true"）按“没检测到代理就不打开”预选（偏安全）。
+   */
   function netOf(p) {
-    const raw = typeof p.localProxy === 'string' ? p.localProxy : '';
-    if (raw) {
+    const raw = p.localProxy;
+    if (raw != null && raw !== '') {
       const ok = FP.rules.parseLocalProxy(raw);
       if (ok) return { netMode: 'local', proxyScheme: ok.scheme, proxyPort: String(ok.port) };
-      const m = /^(\w+):\/\/.*:(\d+)$/.exec(raw);
-      return { netMode: 'local', proxyScheme: m && m[1].toLowerCase() === 'socks5' ? 'socks5' : 'http', proxyPort: m ? m[2] : '' };
+      const m = typeof raw === 'string' ? /^(\w+):\/\//.exec(raw) : null;
+      return { netMode: 'local', proxyScheme: m && m[1].toLowerCase() === 'socks5' ? 'socks5' : 'http', proxyPort: '' };
     }
-    return { netMode: p.requireProxy === true ? 'require' : 'system', proxyScheme: 'http', proxyPort: '' };
+    return { netMode: p.requireProxy != null && p.requireProxy !== false ? 'require' : 'system', proxyScheme: 'http', proxyPort: '' };
   }
+  /** 配置里无效的原值（gpu 还包括 macOS / Linux 配 real）：{ 字段: 原值 } */
+  function invalidOf(p, platform) {
+    const R = FP.rules, out = {};
+    if (p.gpu != null && (R.gpu(p.gpu) || (p.gpu === 'real' && (platform === 'macos' || platform === 'linux')))) out.gpu = p.gpu;
+    if (p.fullVersion != null && R.fullVersion(p.fullVersion)) out.fullVersion = p.fullVersion;
+    if (p.engine != null && R.engine(p.engine)) out.engine = p.engine;
+    if (p.localProxy != null && p.localProxy !== '' && !R.parseLocalProxy(p.localProxy)) out.localProxy = p.localProxy;
+    if (p.requireProxy != null && typeof p.requireProxy !== 'boolean') out.requireProxy = p.requireProxy;
+    return out;
+  }
+  const rawText = (v) => { const s = JSON.stringify(v) ?? String(v); return s.length > 60 ? `${s.slice(0, 60)}…` : s; };
+  /** 无效原值的字段错误（显示原值；用户明确选择之前一直显示） */
+  function invalidError(k) {
+    if (k === 'gpu' && invalid.gpu === 'real') return '配置里是真实显卡（real），macOS / Linux 环境只能用按种子档案：请重新选择';
+    if (k === 'localProxy') {
+      const parts = [];
+      if ('localProxy' in invalid) parts.push(`本机代理原值 ${rawText(invalid.localProxy)}`);
+      if ('requireProxy' in invalid) parts.push(`requireProxy 原值 ${rawText(invalid.requireProxy)}`);
+      const what = `配置里的值无效（${parts.join('；')}），不会自动改写`;
+      if ('localProxy' in invalid) return `${what}：请填写 127.0.0.1 上的端口，或重新选择出口`;
+      return base?.netMode === 'require' ? `${what}：已按“没检测到代理就不打开”预选，请点选确认或改选其他出口`
+        : `${what}：请点选确认出口`;
+    }
+    return `配置里的值无效（原值 ${rawText(invalid[k])}），请重新选择`;
+  }
+  /** WebGL 显卡已经由用户定下：点过单选，或改了平台而现在是 macOS / Linux（只能按种子） */
+  const gpuChosen = () => userSlots.has('gpu') || (cross() && userSlots.has('platform'));
+  /** 无效原值所在的字段还在等用户选择 */
+  const pendingInvalid = (k) => {
+    if (k === 'gpu') return 'gpu' in invalid && !gpuChosen();
+    if (k === 'localProxy') return ('localProxy' in invalid || 'requireProxy' in invalid) && !userSlots.has('localProxy');
+    return k in invalid && !userSlots.has(k);
+  };
 
   function startEdit(c) {
     const p = FP.app.byName(c.name);
@@ -191,11 +235,14 @@
       deviceMemory: finite(p.deviceMemory),
       group: typeof p.group === 'string' ? p.group : '',
       note: typeof p.note === 'string' ? p.note : '',
-      gpu: p.gpu === 'real' ? 'real' : 'seed',
-      fullVersion: p.fullVersion === 'engine' ? 'engine' : 'seed',
-      engine: typeof p.engine === 'string' ? p.engine : '',
+      // 缺失 = seed；无效的原值不选任何一项（''），用户选了才写入
+      gpu: p.gpu === 'real' || p.gpu === 'seed' ? p.gpu : p.gpu == null ? 'seed' : '',
+      fullVersion: p.fullVersion === 'engine' || p.fullVersion === 'seed' ? p.fullVersion : p.fullVersion == null ? 'seed' : '',
+      // 无效的内核原样显示为“当前值，无效”，选别的才写入
+      engine: typeof p.engine === 'string' ? p.engine : p.engine == null ? '' : rawText(p.engine),
       ...netOf(p),
     };
+    invalid = invalidOf(p, eff.platform);
     draft = { ...base };
     // 行菜单“换一个种子…”：带着新种子（和启动器为它给出的值）进来，按换种子的规则处理（运行中的环境不改）
     if (c.preset && c.preset.seed != null && !p.running) {
@@ -371,10 +418,24 @@
     applySeedChange();
     scheduleSuggestion(delay);
   }
-  /** 用户改了某一项：新建页记为有改动，清掉该项的接口错误 */
+  /** 用户改了某一项：新建页记为有改动，记下动过的位置，清掉该项的接口错误 */
   function mark(slot) {
     changed = true;
+    userSlots.add(slot);
     delete serverErrors[slot];
+  }
+  /**
+   * 点已经选中的单选项不会触发 change：配置里的原值无效、要等用户明确选择时（例如 requireProxy 写坏了、已按偏安全预选），
+   * 把这次点击当作确认
+   */
+  const RADIO_SLOT = { gpu: 'gpu', fullVersion: 'fullVersion', netMode: 'localProxy' };
+  function confirmRadio(rb) {
+    const slot = RADIO_SLOT[rb.dataset.radio];
+    if (!slot || !draft || readOnly() || rb.disabled || !pendingInvalid(slot)) return;
+    const current = { gpu: gpuValue(), fullVersion: draft.fullVersion, netMode: draft.netMode }[rb.dataset.radio];
+    if (rb.value !== current) return; // 选了别的项：change 事件会处理
+    mark(slot);
+    rerender();
   }
 
   // ---------- 要保存的内容 ----------
@@ -416,22 +477,22 @@
     if (draft.group.trim() !== base.group.trim()) patch.group = draft.group.trim() || null;
     if (draft.note !== base.note) patch.note = draft.note.trim() ? draft.note : null;
 
-    // 新字段比较实际生效的值（缺失 = seed / 自动）；配置里原来的值无效时按表单上的值写回
+    // 新字段比较实际生效的值（缺失 = seed / 自动）。配置里原来的值无效时，用户明确选择之前不写（表单上一直报错），不悄悄改写
     const gpu = gpuValue();
-    const gpuOk = orig.gpu == null || orig.gpu === 'real' || orig.gpu === 'seed';
-    if (gpu !== base.gpu || !gpuOk) patch.gpu = cross() ? null : gpu; // macOS / Linux 不写（缺失 = seed）
-    const fvOk = orig.fullVersion == null || orig.fullVersion === 'engine' || orig.fullVersion === 'seed';
-    if (draft.fullVersion !== base.fullVersion || !fvOk) patch.fullVersion = draft.fullVersion;
-    const engineOk = orig.engine == null || orig.engine === '' || FP.rules.ENGINE_IDS.includes(orig.engine);
-    if (draft.engine !== base.engine || !engineOk) patch.engine = draft.engine || null;
+    if (!('gpu' in invalid)) { if (gpu !== base.gpu) patch.gpu = cross() ? null : gpu; } // macOS / Linux 不写（缺失 = seed）
+    else if (gpuChosen() && gpu) patch.gpu = cross() ? null : gpu;
+    if (!('fullVersion' in invalid)) { if (draft.fullVersion !== base.fullVersion) patch.fullVersion = draft.fullVersion; }
+    else if (userSlots.has('fullVersion') && draft.fullVersion) patch.fullVersion = draft.fullVersion;
+    if (draft.engine !== base.engine) patch.engine = draft.engine || null;
 
-    // 网络：本机代理与 requireProxy 一起决定
-    const wantProxy = draft.netMode === 'local' ? proxyUrl() : '';
-    const hadProxy = typeof orig.localProxy === 'string' ? orig.localProxy : orig.localProxy == null ? '' : null;
-    if (wantProxy !== hadProxy) patch.localProxy = wantProxy || null;
-    const wantRequire = draft.netMode === 'require';
-    const reqOk = orig.requireProxy == null || typeof orig.requireProxy === 'boolean';
-    if (!reqOk || wantRequire !== (orig.requireProxy === true)) patch.requireProxy = wantRequire ? true : null;
+    // 网络：本机代理与 requireProxy 一起决定；只有动过网络设置才写（打开时本机代理与 requireProxy: true 并存、原值无效都不算改动）
+    if (userSlots.has('localProxy')) {
+      const wantProxy = draft.netMode === 'local' ? proxyUrl() : '';
+      const hadProxy = typeof orig.localProxy === 'string' ? orig.localProxy : orig.localProxy == null ? '' : null;
+      if (wantProxy !== hadProxy) patch.localProxy = wantProxy || null;
+      const wantRequire = draft.netMode === 'require';
+      if ('requireProxy' in invalid || wantRequire !== (orig.requireProxy === true)) patch.requireProxy = wantRequire ? true : null;
+    }
     return { patch, pending };
   }
 
@@ -539,9 +600,12 @@
       e.brand = ctx.mode === 'create' || draft.brand !== base.brand ? r.brand(draft.brand) : '';
       e.timezone = r.timezone(draft.timezone, choices()?.timezones);
       e.lang = r.lang(draft.lang, choices()?.locales);
-      e.fullVersion = r.fullVersion(draft.fullVersion);
-      e.engine = r.engine(draft.engine);
-      if (draft.netMode === 'local') e.localProxy = portError(draft.proxyPort);
+      // 配置里的无效原值：用户明确选择之前一直报错（显示原值），不能保存
+      if (pendingInvalid('gpu')) e.gpu = invalidError('gpu');
+      e.fullVersion = pendingInvalid('fullVersion') ? invalidError('fullVersion') : r.fullVersion(draft.fullVersion);
+      e.engine = 'engine' in invalid && draft.engine === base.engine ? invalidError('engine') : r.engine(draft.engine);
+      if (pendingInvalid('localProxy')) e.localProxy = invalidError('localProxy');
+      else if (draft.netMode === 'local') e.localProxy = portError(draft.proxyPort);
       if (cpuSource() === 'custom' && !validCpu(draft.hardwareConcurrency)) e.hardwareConcurrency = 'CPU 线程取 1 – 1024 的整数';
       if (draft.memMode === 'custom' && !validMemory(draft.deviceMemory)) e.deviceMemory = '内存取值 0.25 – 32 GB';
     }
@@ -556,7 +620,8 @@
   }
 
   // ---------- 小组件 ----------
-  const f2 = (v) => Number(v).toFixed(2);
+  /** 文字参数两位小数：取值与启动参数相同（FP.num 的舍入），只补齐末尾的 0 */
+  const f2 = (v) => FP.num2(v);
   const errSlot = (k) => `<span class="ferr" id="err-${k}" data-err="${k}"${errors[k] ? '' : ' hidden'}>${esc(errors[k] || '')}</span>`;
   const describe = (k, hint = true) => `aria-describedby="err-${k}${hint ? ` hint-${k}` : ''}" aria-invalid="${errors[k] ? 'true' : 'false'}"`;
   const radio = (group, value, text, checked, disabled) => `<label class="radio">
@@ -624,23 +689,28 @@
   function gpuSummary(m) {
     if (m.gpu === 'real') return '真实显卡';
     if (m.gpuProfile) return `显卡档案 ${m.gpuProfile.label}`;
+    if (!m.gpu) return '显卡未选择';
     return draft.platform === 'linux' ? '显卡不伪装' : '显卡按种子';
   }
+  /** 档案与本机显卡厂商不同 / 双显卡时可能不同 */
+  const gpuTag = (m) => (m.gpuMatch === 'differ' ? tag('显卡厂商不符', 'tag--warn') : m.gpuMatch === 'maybe' ? tag('显卡可能不符', 'tag--warn') : '');
+  const fixTag = (...keys) => (keys.some((k) => errors[k]) ? tag('需修改', 'tag--warn') : '');
   const sum = (parts, tags = '') => `<span class="sexp__text">${parts.filter(Boolean).map(esc).join(' · ')}</span>${tags}`;
   function previews(m) {
     const pl = platformInfo(draft.platform);
     const brandOk = !FP.rules.brand(draft.brand);
     const regionBad = errors.timezone || errors.lang;
+    const fv = draft.fullVersion === 'engine' ? '版本随内核' : draft.fullVersion === 'seed' ? '版本按种子' : '版本未选择';
     return {
-      'fp-system': sum([pl?.label, draft.brand || '不指定品牌', draft.fullVersion === 'engine' ? '版本随内核' : '版本按种子',
-        draft.engine ? `固定 ${FP.engineLabel(draft.engine, engineList())}` : '内核自动'],
-      (pl ? '' : tag(`平台无效：${draft.platform}`, 'tag--warn')) + (cross() ? tag('可被识破', 'tag--warn') : '') + (brandOk ? '' : tag('品牌不识别', 'tag--warn'))),
+      'fp-system': sum([pl?.label, draft.brand || '不指定品牌', fv, draft.engine ? `固定 ${FP.engineLabel(draft.engine, engineList())}` : '内核自动'],
+        (pl ? '' : tag(`平台无效：${draft.platform}`, 'tag--warn')) + (cross() ? tag('可被识破', 'tag--warn') : '') + (brandOk ? '' : tag('品牌不识别', 'tag--warn'))
+        + fixTag('fullVersion', 'engine')),
       'fp-region': sum([draft.timezone ? `${FP.city(draft.timezone)} ${FP.utcOffset(draft.timezone)}`.trim() : '未设置时区', draft.lang || '未设置语言'],
         regionBad ? tag('需修改', 'tag--warn') : ''),
-      'fp-net': sum([netSummary()], m.shared ? tag('共用出口') : ''),
-      'fp-display': draft.canvas === 'noise' ? sum([gpuSummary(m)], tag('噪声模式', 'tag--warn') + (m.gpuMatch === 'differ' ? tag('显卡厂商不符', 'tag--warn') : ''))
+      'fp-net': sum([netSummary()], (m.shared ? tag('共用出口') : '') + fixTag('localProxy')),
+      'fp-display': draft.canvas === 'noise' ? sum([gpuSummary(m)], tag('噪声模式', 'tag--warn') + gpuTag(m) + fixTag('gpu'))
         : sum([gpuSummary(m), naturalEngine() ? '自然模式' : '自然模式（未生效）', m.text ? `文字 ${f2(m.text.c)} / ${f2(m.text.g)}` : `文字 ${pendingNote(m.ts)}`],
-          (m.gpuMatch === 'differ' ? tag('显卡厂商不符', 'tag--warn') : '') + (m.twin ? tag('文字参数重复', 'tag--warn') : '')),
+          gpuTag(m) + (m.twin ? tag('文字参数重复', 'tag--warn') : '') + fixTag('gpu')),
       'fp-hardware': sum([m.cs === 'macos' ? 'CPU 按机型' : m.cpu != null ? `CPU ${m.cpu} 线程` : `CPU ${pendingNote(m.cs)}`, memoryTag()]),
     };
   }
@@ -729,8 +799,10 @@
         : m.engine?.exists === false ? hint('网页看到的完整版本号是所选内核的真实版本（内核装好后才能读到）。', 'hint-fullVersion')
           : hint('取不到内核版本，启动器会拒绝打开；可以改成按种子。', 'hint-fullVersion', true);
     }
-    else h = hint(`按种子从 ${branch} 里取一个，可能比内核的实际版本还新。`, 'hint-fullVersion');
-    return h + (ctx.mode === 'edit' && draft.fullVersion !== base.fullVersion && draft.brand === 'Chrome' ? changeNote('改了完整版本号') : '');
+    else if (draft.fullVersion === 'seed') h = hint(`按种子从 ${branch} 里取一个，可能比内核的实际版本还新。`, 'hint-fullVersion');
+    else h = hint('请选择完整版本号的来源。', 'hint-fullVersion');
+    const changedHere = ctx.mode === 'edit' && draft.fullVersion !== base.fullVersion && !('fullVersion' in invalid);
+    return h + (changedHere && draft.brand === 'Chrome' ? changeNote('改了完整版本号') : '');
   }
 
   function engineOptions() {
@@ -748,10 +820,13 @@
     const e = m.engine;
     const parts = [];
     const ver = e?.version ? `版本 ${e.version}` : '';
-    // 原版内核不是 repair_canvas.py 构建的，本来就没有构建清单
-    const check = e?.check === 'unverified' ? (e.id === 'chromium' ? '原版内核（不需要构建清单）' : '未验证（旧构建，没有构建清单）') : e?.check === 'ok' ? '已验证' : '';
+    // 原版内核不是 repair_canvas.py 构建的，本来就没有构建清单；'ok' 只说明清单与目录对得上，不是内容校验
+    const check = e?.check === 'unverified' ? (e.id === 'chromium' ? '原版内核（不需要构建清单）' : '未验证（旧构建，没有构建清单）')
+      : e?.check === 'ok' ? '清单相符（只核对内核名称、配方和 chrome.dll 大小，不核对文件内容）' : '';
     const facts = [ver, check].filter(Boolean).join(' · ');
-    if (!draft.engine) {
+    if (draft.engine && !FP.rules.ENGINE_IDS.includes(draft.engine)) {
+      parts.push(hint('配置里的内核值无效，启动器会拒绝打开这个环境；请选择自动，或固定到一个已知的内核。', 'hint-engine', true));
+    } else if (!draft.engine) {
       parts.push(hint(`由启动器按顺序选第一个已安装的内核${e ? `，现在是「${e.label}」` : '；现在没有可用的内核'}。以后装了别的内核会自动换用，指纹可能随之变化。${facts ? ` ${facts}` : ''}`, 'hint-engine'));
     } else {
       parts.push(hint(`只用这个内核：它不在时拒绝打开，不会换用别的内核。${facts ? ` ${facts}` : ''}`, 'hint-engine'));
@@ -778,7 +853,7 @@
     return srow('platform', '操作系统', platformSeg(ro), `<div class="srow__more" id="hint-platform">${platformHint}</div>`)
       + srow('brand', '浏览器品牌', select('brand', brands, draft.brand, { disabled: ro }), brandHint())
       + srow('fullVersion', '完整版本号', '', `<div class="srow__more">
-          ${radioGroup('lbl-fullVersion', radio('fullVersion', 'engine', '与内核一致（推荐）', draft.fullVersion === 'engine', ro) + radio('fullVersion', 'seed', '按种子', draft.fullVersion !== 'engine', ro))}
+          ${radioGroup('lbl-fullVersion', radio('fullVersion', 'engine', '与内核一致（推荐）', draft.fullVersion === 'engine', ro) + radio('fullVersion', 'seed', '按种子', draft.fullVersion === 'seed', ro))}
           ${fullVersionHtml(m)}</div>`)
       + srow('engine', '内核', select('engine', engineOptions(), draft.engine, { disabled: ro }), engineHtml(m));
   }
@@ -854,15 +929,15 @@
     const parts = [];
     const mode = draft.netMode;
     const n = overview()?.network;
-    const none = n && !n.systemProxy?.enabled && !n.systemProxy?.pac && !n.tun?.detected;
+    // 与启动器同一条规则（fp.ps1 Get-FpDirectRisk）：没接管外网路由的 TUN、PAC、不覆盖 HTTPS 的系统代理都挡不住直连
+    const risk = n ? FP.directRisk(n) : [];
     if (mode === 'system') {
       parts.push(hint(`走 Windows 系统代理、PAC 或 TUN（和以前一样）；代理退出或规则直连时会直连。${systemNetText()}`, 'hint-localProxy'));
-      if (none) parts.push(hint('现在没有检测到系统代理、PAC 或 TUN，打开后可能直连。', '', true));
+      if (risk.length) parts.push(hint(`现在打开可能直连：${risk.join('；')}。`, '', true));
     } else if (mode === 'require') {
-      parts.push(hint(`打开前检查：要有系统代理，或接管了外网路由、IPv6 也不绕过的 TUN，否则不打开（只有 PAC 不算，脚本可能让网站直连）；`
-        + `打开后代理退出仍可能直连。${systemNetText()}`, 'hint-localProxy'));
-      const block = n ? FP.requireProxyBlock(n) : '';
-      if (block) parts.push(hint(`现在打开会被拒绝：${block}。`, '', true));
+      parts.push(hint('打开前检查：要有覆盖 HTTPS、没有 PAC、例外列表里没有 * 的系统代理，或接管了外网路由、IPv6 也不绕过的 TUN，否则不打开'
+        + `（PAC 不算：脚本可能让网站直连）；打开后代理退出仍可能直连。${systemNetText()}`, 'hint-localProxy'));
+      if (risk.length) parts.push(hint(`现在打开会被拒绝：${risk.join('；')}。`, '', true));
     } else {
       parts.push(hint('只走这个端口：端口没在监听就不打开；代理中途退出时网页打不开，不会改走系统代理（失效即断网）。域名由代理解析。', 'hint-localProxy'));
       const c = proxyCheck && proxyCheck.url === proxyUrl() ? proxyCheck : null;
@@ -885,7 +960,8 @@
           <option value="http"${draft.proxyScheme === 'http' ? ' selected' : ''}>HTTP</option><option value="socks5"${draft.proxyScheme === 'socks5' ? ' selected' : ''}>SOCKS5</option>
         </select>${icon('chevronDown')}</label>
         <span class="num weak">127.0.0.1 :</span>
-        <input class="input num${errors.localProxy ? ' is-error' : ''}" data-f="proxyPort" value="${esc(draft.proxyPort)}" inputmode="numeric" maxlength="5" placeholder="7890"
+        <input class="input num${errors.localProxy ? ' is-error' : ''}" data-f="proxyPort" value="${esc(draft.proxyPort)}" inputmode="numeric" maxlength="5"
+          placeholder="${pendingInvalid('localProxy') ? '端口' : '7890'}"
           autocomplete="off" spellcheck="false" style="width:96px" aria-label="端口" ${describe('localProxy')}${ro ? ' readonly' : ''}>
         <button type="button" class="btn" data-ed="check-port"${ro || portError(draft.proxyPort) || proxyCheck?.busy ? ' disabled' : ''}>${icon('refresh')}检测端口</button>
       </div>` : '';
@@ -905,18 +981,22 @@
     else if (m.gpu === 'real') {
       const which = host.length > 1 ? `本机正在用的显卡（本机有 ${hostNames}）` : `本机显卡${hostNames ? `（${hostNames}）` : ''}`;
       parts.push(hint(`WebGL 报${which}，和 WebGPU 一致。用真实显卡的环境 WebGL 渲染器都相同，和同一台电脑上的普通浏览器一样。`, 'hint-gpu'));
-    } else if (!m.gpuProfile) parts.push(hint(seedError(draft.seed) ? '种子有效后显示对应的显卡档案。' : '这个平台没有显卡档案。', 'hint-gpu'));
+    } else if (!m.gpu) parts.push(hint('请选择真实显卡或按种子档案。', 'hint-gpu'));
+    else if (!m.gpuProfile) parts.push(hint(seedError(draft.seed) ? '种子有效后显示对应的显卡档案。' : '这个平台没有显卡档案。', 'hint-gpu'));
     else {
       const p = m.gpuProfile;
       if (m.gpuMatch === 'differ') {
         parts.push(infobar('warn', `<b>档案：${esc(p.label)}</b>与本机显卡（${esc(hostNames)}）厂商不同：WebGL 报 ${esc(p.vendorLabel)}，WebGPU 仍报本机显卡，网页一对比就能发现。改用真实显卡可以消除。`, true));
+      } else if (m.gpuMatch === 'maybe') {
+        parts.push(infobar('warn', `<b>档案：${esc(p.label)}</b>双显卡（${esc(hostNames)}）：WebGPU 只报浏览器正在用的那块显卡（Windows 上不随 powerPreference 改变），`
+          + `可能与按种子的 ${esc(p.vendorLabel)} 档案不同；请用「体检」确认，或改用真实显卡。`, true));
       } else {
         const tail = m.gpuMatch === 'same' ? `与本机显卡同为 ${p.vendorLabel}；型号不同时 WebGPU 报的架构仍可能对不上，以体检结果为准。` : '读不到本机显卡，无法比较厂商。';
         parts.push(`<div class="fhint" id="hint-gpu">档案：<span title="${esc(p.renderer)}">${esc(p.label)}</span>。${esc(tail)}</div>`);
       }
     }
     if (draft.platform === 'macos') parts.push(hint('macOS 环境只能用按种子档案（Apple M 系列）。'));
-    if (ctx.mode === 'edit' && m.gpu !== base.gpu) parts.push(changeNote('改了 WebGL 显卡'));
+    if (ctx.mode === 'edit' && m.gpu !== base.gpu && !('gpu' in invalid)) parts.push(changeNote('改了 WebGL 显卡'));
     return parts.join('');
   }
 
@@ -1420,6 +1500,8 @@
   const content = $('#content');
   content.addEventListener('click', async (e) => {
     if (FP.state.page !== 'edit' || !ctx) return;
+    const rb = e.target.closest?.('input[data-radio]');
+    if (rb) { confirmRadio(rb); return; }
     const t = e.target.closest('[data-ed]');
     if (!t || t.disabled) return;
     const act = t.dataset.ed;

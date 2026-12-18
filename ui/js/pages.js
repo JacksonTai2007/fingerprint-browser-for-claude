@@ -69,10 +69,11 @@
     const noise = pick((p) => isNoise(p));
     const weak = pick((p, e) => !isNoise(p) && !!e.engine?.pinned && !e.engine.naturalMode);
     const customMem = pick((p, e) => p.deviceMemory != null && e.memory != null && e.memory !== bucket);
-    // WebGL 显卡按 gpu 字段统计：真实显卡 / 按种子档案；按种子的再看和本机显卡是不是同一厂商
+    // WebGL 显卡按 gpu 字段统计：真实显卡 / 按种子档案；按种子的再看和本机显卡是不是同一厂商（双显卡时可能不同）
     const gpuReal = pick((p, e) => e.gpu === 'real');
     const gpuSeed = pick((p, e) => e.gpu === 'seed');
     const gpuDiffer = pick((p, e) => e.gpu === 'seed' && !!e.webgl && FP.gpuMatch(e.webgl, o) === 'differ');
+    const gpuMaybe = pick((p, e) => e.gpu === 'seed' && !!e.webgl && FP.gpuMatch(e.webgl, o) === 'maybe');
     const cjk = pick((p) => /^(zh|ja|ko)(-|$)/i.test(typeof p.lang === 'string' ? p.lang : ''));
     const badBrand = pick((p) => typeof p.brand === 'string' && p.brand !== '' && !FP.rules.BRANDS.includes(p.brand));
     const missed = new Set([...noise, ...weak, ...customMem, ...gpuSeed]).size;
@@ -97,8 +98,10 @@
     const noisyText = () => [noise.length && `${noise.length} 个噪声模式`, weak.length && `${weak.length} 个固定在非隐私内核`].filter(Boolean).join(' · ');
     let gpuSide;
     if (!ready) gpuSide = status('muted', '正在读取…');
-    else if (gpuDiffer.length) gpuSide = status('warn', `${gpuDiffer.length} 个与本机显卡厂商不同`);
-    else if (gpuSeed.length) gpuSide = status('muted', `${gpuReal.length} 个真实 · ${gpuSeed.length} 个按种子`);
+    else if (gpuDiffer.length || gpuMaybe.length) {
+      gpuSide = status('warn', [gpuDiffer.length && `${gpuDiffer.length} 个与本机显卡厂商不同`,
+        gpuMaybe.length && `${gpuMaybe.length} 个可能不同（双显卡）`].filter(Boolean).join(' · '));
+    } else if (gpuSeed.length) gpuSide = status('muted', `${gpuReal.length} 个真实 · ${gpuSeed.length} 个按种子`);
     else gpuSide = status('ok', eff.length ? '全部用真实显卡' : '新建默认真实显卡');
     return page(`
       ${head('隐私防护', '所有环境共用这些防护，由内核补丁、启动参数和隐私扩展共同完成。', `<button class="btn" data-action="nav" data-page="engine">${icon('chip')}查看内核</button>`)}
@@ -115,7 +118,8 @@
         row('speaker', '音频与 ClientRects 不加噪', '已知采样原样穿过音频图，文字矩形与未改动的 Chromium 逐值相同。',
           noisy ? status('warn', `${noisy} 个环境仍加噪`) : needs(3)),
         row('monitor', 'WebGL 显卡', '真实显卡：WebGL 渲染器和 WebGPU 适配器都报本机显卡，两者一致，新建环境默认用它。按种子档案：WebGL 报 13 款常见 Windows 显卡之一'
-          + '（macOS 环境为 6 款 Apple 芯片，Linux 不伪装），WebGPU 仍报本机显卡，厂商不同时网页一比就能识破。', gpuSide),
+          + '（macOS 环境为 6 款 Apple 芯片，Linux 不伪装），WebGPU 仍报本机显卡，厂商不同时网页一比就能识破；双显卡的电脑上 WebGPU 只报浏览器正在用的那一块，'
+          + '与档案可能相同也可能不同，以「体检」为准。', gpuSide),
         row('chip', '设备内存一致', `navigator.deviceMemory 与 Device-Memory 请求头都是本机档位（${esc(FP.num(bucket))} GB）；自定义内存的环境只改 JS 里的值，两者会不一致。`,
           customMem.length ? status('warn', `${customMem.length} 个环境自定义了内存`) : needs(3)),
         row('chip', 'CPU 线程取常见值', `没保存线程数的环境，内核按种子给出的少见值（如 10、14、18）就近改为常见值；macOS 环境交给内核的 Apple 机型表。本机 ${esc(FP.num(o.machine?.cpuThreads))} 线程。`, needs(3)),
@@ -143,8 +147,8 @@
   }
 
   // ---------- 网络检查 ----------
-  /** 按环境的出口：本机代理按端口归并（重复端口标黄），其余按「跟随系统」「没有代理不打开」归并 */
-  function exits(state, direct) {
+  /** 按环境的出口：本机代理按端口归并（重复端口标黄），其余按「跟随系统」「没有代理不打开」归并；risk 为 FP.directRisk 的原因 */
+  function exits(state, risk) {
     const ports = new Map(); // 端口 → { urls: Set, names: [], running: [] }
     const system = [], require = [], broken = [];
     for (const p of state.profiles) {
@@ -178,11 +182,12 @@
       return row('vpn', title, desc, `${result}${btn}`);
     });
     if (system.length) {
-      rows.push(row('world', '跟随系统代理 / TUN', names(system, 8),
-        direct ? status('warn', `${system.length} 个环境可能直连`) : status('muted', `${system.length} 个环境`)));
+      // 与启动器同一条规则（FP.directRisk）：没接管外网路由的 TUN、PAC、不覆盖 HTTPS 的系统代理都挡不住直连
+      rows.push(row('world', '跟随系统代理 / TUN', `${names(system, 8)}${risk.length ? `<br>${esc(`当前流量可能直连：${risk.join('；')}`)}。` : ''}`,
+        risk.length ? status('warn', `${system.length} 个环境可能直连`) : status('muted', `${system.length} 个环境`)));
     }
     if (require.length) {
-      // 与启动器同一条规则：系统代理，或接管外网路由且 IPv6 不绕过的 TUN 才算；只有 PAC 不算
+      // 与启动器同一条规则：能挡住直连的系统代理，或接管外网路由且 IPv6 不绕过的 TUN 才算；PAC 不算
       const block = FP.requireProxyBlock(state.overview?.network);
       rows.push(row('lock', '跟随系统，没有检测到代理就不打开', `${names(require, 8)}${block ? `<br>${esc(block)}。` : ''}`,
         block ? status('warn', `${require.length} 个现在会拒绝打开`) : status('ok', `${require.length} 个环境`)));
@@ -199,39 +204,60 @@
     const sp = n.systemProxy || {}, tun = n.tun || {}, v6 = n.ipv6 || {};
     const warnings = FP.networkWarnings(n);
     const warn = (id) => warnings.find((w) => w.id === id);
-    const direct = !!warn('direct');
+    // 跟随系统的环境会不会直连、哪些出口真正挡得住（与启动器同一条规则：fp.ps1 Get-FpDirectRisk）
+    const risk = FP.directRisk(n);
+    const cover = FP.networkCover(n);
+    const incomplete = sp.coversHttps == null || sp.bypassAll == null || tun.routed == null;
     const btn = `<button class="btn${local.checking ? ' is-busy' : ''}" data-action="recheck-network" ${local.checking ? 'disabled' : ''}>${
       local.checking ? '<span class="ring" aria-hidden="true"></span>检测中' : icon('refresh') + '重新检测'}</button>`;
     const checked = `上次检测：${esc(FP.relTime(n.checkedAt))}。每次打开环境时，启动器也会重新检测。`;
-    const via = [sp.enabled && `系统代理 ${esc(sp.server)}`, sp.pac && 'PAC 自动代理', tun.detected && `TUN ${esc(tun.adapter)}`].filter(Boolean);
+    const via = [cover.proxy && `系统代理 ${esc(sp.server)}`, cover.tun && `TUN ${esc(tun.adapter)}`].filter(Boolean);
     const banner = warnings.length
-      ? alert('warn', `<b>有 ${warnings.length} 项需注意</b>${warnings.map((w) => esc(w.title)).join('、')}。${checked}`)
+      ? alert('warn', `<b>有 ${warnings.length} 项需注意</b>${warnings.map((w) => esc(w.text)).join('<br>')}<br>${checked}`)
       : alert('info', `<b>网络跟随系统代理 / TUN</b>${via.join('、')}，没有需注意的项。${checked}`);
 
     let v6Row;
     if (!tun.detected) v6Row = row('network', 'IPv6', '只在检测到 TUN 时检查：看 IPv6 默认路由是否经过 TUN。', status('muted', '未检查'));
     else if (warn('ipv6')) v6Row = row('network', 'IPv6 可能绕过 TUN', esc(warn('ipv6').text), status('warn', '需注意'));
-    else if (v6.bypassesTun) {
+    else if (v6.bypassesTun && cover.proxy) {
       v6Row = row('network', 'IPv6', `IPv6 默认路由走 ${esc(v6.adapter)}，没有经过 TUN；当前开着系统代理，浏览器的 HTTP(S) 走代理，不受影响。关闭系统代理、只靠 TUN 时需要处理。`, status('muted', '不受影响'));
+    } else if (v6.bypassesTun) {
+      // 系统代理开着却挡不住直连（PAC、不覆盖 HTTPS、例外 *）：IPv6 同样会绕过 TUN
+      v6Row = row('network', 'IPv6 可能绕过 TUN', `IPv6 默认路由走 ${esc(v6.adapter)}，没有经过 TUN；系统代理挡不住直连时，支持 IPv6 的网站会看到真实 IPv6。`
+        + '请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6。', status('warn', '需注意'));
     } else v6Row = row('network', 'IPv6', 'IPv6 默认路由经过 TUN，或本机没有可用的公网 IPv6。', status('ok', '未绕过'));
     const socks = warn('socks');
     const value = (text) => `<span class="path">${esc(text)}</span>`;
+
+    // 系统代理开着却挡不住直连的原因（PAC 优先、只有按协议的条目、例外列表里有 *）
+    let spSide, spNote = '';
+    if (!sp.enabled) spSide = status(risk.length ? 'warn' : 'muted', '未开启');
+    else if (cover.proxy) spSide = `${value(sp.server)}${status('ok', '已开启')}`;
+    else if (incomplete) spSide = `${value(sp.server)}${status('warn', '无法确认')}`;
+    else if (sp.pac) { spSide = `${value(sp.server)}${status('warn', 'PAC 优先')}`; spNote = '设置了 PAC 时 Chromium 先按 PAC 脚本走，手动代理只在取不到脚本时才用。'; }
+    else if (sp.coversHttps !== true) { spSide = `${value(sp.server)}${status('warn', '不含 HTTPS')}`; spNote = '只有按协议的条目，没有 https= 或 socks=：HTTPS 网站会直连。'; }
+    else { spSide = `${value(sp.server)}${status('warn', '例外列表有 *')}`; spNote = '例外列表里有 *：所有网站都不走代理。'; }
+    // PAC：脚本可能对网站返回 DIRECT；只有接管外网路由的 TUN 兜得住。「自动检测设置」（WPAD）只作说明
+    const wpad = sp.autoDetect === true ? '<br>Windows「自动检测设置」开着，网络里有 WPAD 时它会优先于手动代理。' : '';
+    const pacSide = sp.pac ? `${value(sp.pac)}${cover.tun ? status('muted', '已设置') : status('warn', '可能直连')}` : status('muted', '未设置');
+    let tunSide;
+    if (!tun.detected) tunSide = status(risk.length ? 'warn' : 'muted', '未检测到');
+    else if (tun.routeError) tunSide = `${value(tun.adapter)}${status('warn', '无法确认路由')}`;
+    else if (tun.routed === true) tunSide = `${value(tun.adapter)}${status('ok', '接管外网路由')}`;
+    else tunSide = `${value(tun.adapter)}${status('warn', tun.routed === false ? '外网路由不经过它' : '无法确认')}`;
 
     return page(`
       ${head('网络检查', '只读查看系统代理、PAC、TUN 与 IPv6 路由，不修改任何系统设置。', btn)}
       ${banner}
       ${group('出口', [
-        row('world', '系统代理', '没有设本机代理端口的环境，流量交给 Windows 系统代理。',
-          sp.enabled ? `${value(sp.server)}${status('ok', '已开启')}` : status(direct ? 'warn' : 'muted', '未开启')),
-        row('code', 'PAC 自动代理', 'Windows 的自动配置脚本；设置后浏览器按脚本选择代理。',
-          sp.pac ? `${value(sp.pac)}${status('ok', '已设置')}` : status('muted', '未设置')),
+        row('world', '系统代理', `没有设本机代理端口的环境，流量交给 Windows 系统代理。${spNote ? `<br>${esc(spNote)}` : ''}`, spSide),
+        row('code', 'PAC 自动代理', `Windows 的自动配置脚本；设置后 Chromium 优先按脚本选择代理，脚本可能对网站返回 DIRECT。${wpad}`, pacSide),
         row('vpn', 'TUN 网卡', '按名称识别常见的 TUN / VPN 虚拟网卡（Clash、sing-box、WireGuard 等），再看访问外网的路由是否经过它：'
-          + 'Tailscale、ZeroTier 这类组网 VPN 常驻，却只接管组网流量。',
-          tun.detected ? `${value(tun.adapter)}${tun.routed === false ? status('warn', '外网路由不经过它') : status('ok', '已检测到')}` : status(direct ? 'warn' : 'muted', '未检测到')),
+          + `Tailscale、ZeroTier 这类组网 VPN 常驻，却只接管组网流量。${tun.routeError ? `<br>${esc(`查不了路由：${tun.routeError}`)}` : ''}`, tunSide),
         v6Row,
         row('world', 'DNS', 'DNS 出口由系统和 TUN 决定，本工具不改动。', status('muted', '跟随系统')),
       ])}
-      ${group('按环境的出口', exits(state, direct), { id: 'net-exits', sub: '设了本机代理端口的环境不跟随系统代理；端口没在监听时拒绝打开（失效即断网）' })}
+      ${group('按环境的出口', exits(state, risk), { id: 'net-exits', sub: '设了本机代理端口的环境不跟随系统代理；端口没在监听时拒绝打开（失效即断网）' })}
       ${group('浏览器侧限制', [
         row('key', 'SOCKS 代理', socks ? esc(socks.text) : '系统代理里没有 socks= 条目。', socks ? status('warn', '存在') : status('ok', '未使用')),
         row('mic', 'WebRTC', '禁止不经代理的 UDP。', status('ok', '已限制')),
@@ -241,8 +267,9 @@
   }
 
   // ---------- 内核 ----------
+  // 'ok' 只说明构建清单 fp-engine.json 与目录对得上（内核名称、配方、chrome.dll 大小），不是内容校验
   const CHECK_TEXT = {
-    ok: '已验证',
+    ok: '清单相符<span class="weak">（只核对内核名称、配方和 chrome.dll 大小，不核对文件内容）</span>',
     unverified: '<span class="fwarn" title="没有构建清单 fp-engine.json（旧构建）：照常使用，但确认不了目录里是不是这个内核">未验证（旧构建，没有构建清单）</span>',
     mismatch: '<span class="fwarn">构建清单与目录不符，拒绝启动</span>',
   };
