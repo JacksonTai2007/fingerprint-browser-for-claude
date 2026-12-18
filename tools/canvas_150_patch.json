@@ -68,5 +68,11 @@
       "before": "7417",
       "after": "eb17"
     }
-  ]
+  ],
+  "dead_region": {
+    "rva": "0xc392840",
+    "end_rva": "0xc397440",
+    "comment": "Original ShuffleSubchannelColorData loop after the 0xc39271e replacement (which always leaves through jmp 0xc397482). Same function (pdata 0xc3924f0-0xc3974cb); no branch from live code lands in 0xc392835-0xc397482, so the range is used as a code cave for the hook patches.",
+    "sha256": "f0c77012ee7e2e519b482a42d0ed63f2751a36d8c5405d8befcbb1f90e2ebea3"
+  }
 }

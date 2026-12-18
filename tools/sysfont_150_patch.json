@@ -1,0 +1,22 @@
+{
+  "name": "System UI font names",
+  "comment": "gfx::SystemFonts::Initialize: after SystemParametersInfoW(SPI_GETNONCLIENTMETRICS) the five LOGFONT face names (caption, small caption, menu, status, message) become \"Segoe UI\" when --fingerprint= is present and --disable-spoofing has no \"font\". They reach pages as CSS font: menu / small-caption / status-bar.",
+  "version": "150.0.7871.186",
+  "machine": 34404,
+  "dll_size": 315028992,
+  "hook": {
+    "rva": "0x7ccef8a",
+    "before": "660f57c0660f29442420",
+    "resume": [
+      "0x7ccef94"
+    ]
+  },
+  "cave": {
+    "rva": "0xc392840",
+    "end_rva": "0xc393040"
+  },
+  "assembly": [
+    "sysfont_names_x64.asm",
+    "cmdline_find_x64.asm"
+  ]
+}

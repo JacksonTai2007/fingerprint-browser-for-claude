@@ -1,0 +1,23 @@
+{
+  "name": "Speech voice language filter",
+  "comment": "Windows TTS voice enumeration (OneCore, then SAPI fallback): a voice is pushed only when the primary subtag of its LCIDToLocaleName language equals the primary subtag of --lang=. Without --lang= all voices are kept.",
+  "version": "150.0.7871.186",
+  "machine": 34404,
+  "dll_size": 315028992,
+  "hook": {
+    "rva": "0x431788c",
+    "before": "4c8b6424384c3b642440",
+    "resume": [
+      "0x4317896",
+      "0x43178c3"
+    ]
+  },
+  "cave": {
+    "rva": "0xc393040",
+    "end_rva": "0xc393840"
+  },
+  "assembly": [
+    "voice_lang_filter_x64.asm",
+    "cmdline_find_x64.asm"
+  ]
+}
