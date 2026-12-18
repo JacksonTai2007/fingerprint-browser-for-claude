@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- 只运行本目录的脚本（没有内联脚本和 on* 属性）；内联 style 属性仍要用。接入启动器的本机接口时，把它的源加进 connect-src -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <link rel="icon" href="data:,">
+  <title>指纹浏览器</title>
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/app.css">
+  <script src="js/theme-boot.js"></script>
+</head>
+<body class="body--light">
+  <div class="app" id="app">
+    <header class="titlebar">
+      <div class="titlebar__app"><span class="app-icon" id="app-icon"></span><span>指纹浏览器</span></div>
+      <label class="search" id="search-box">
+        <span id="search-icon"></span>
+        <input id="search" type="search" placeholder="搜索名称、分组、备注、时区或种子" autocomplete="off" spellcheck="false" aria-label="搜索环境（名称、分组、备注、时区、语言或种子）">
+        <button class="icon-btn" id="search-clear" data-action="clear-search" hidden aria-label="清除搜索" title="清除搜索"></button>
+        <kbd>Ctrl K</kbd>
+      </label>
+      <div class="caption" aria-hidden="true">
+        <button tabindex="-1" data-action="win" data-win="min" title="最小化"></button>
+        <button tabindex="-1" data-action="win" data-win="max" title="最大化"></button>
+        <button tabindex="-1" data-action="win" data-win="close" class="caption__close" title="关闭"></button>
+      </div>
+    </header>
+    <nav class="nav" id="nav" aria-label="主导航"></nav>
+    <main class="layer" id="content"></main>
+    <footer class="statusbar" id="statusbar"></footer>
+  </div>
+  <div id="popover-root"></div>
+  <div class="notify-root" id="notify-root" role="status" aria-live="polite"></div>
+  <div id="dialog-root"></div>
+
+  <script src="js/icons.js"></script>
+  <script src="js/rules.js"></script>
+  <!-- 浏览器预览用模拟数据；fp.ps1 -Ui 提供界面时换成 js/api.js（真实数据层） -->
+  <script src="js/mock-api.js"></script>
+  <script src="js/util.js"></script>
+  <script src="js/app.js"></script>
+  <script src="js/editor.js"></script>
+  <script src="js/pages.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>

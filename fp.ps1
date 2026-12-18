@@ -1,14 +1,26 @@
 ﻿<#
 指纹浏览器 for Claude
 选择已有环境直接启动；N 新建。所有环境自动加载同一套隐私保护。
-网络跟随 Windows 系统代理 / TUN，不指定代理，不改系统代理、DNS、路由或时区。
+网络默认跟随 Windows 系统代理 / TUN；环境可用 localProxy 指定本机代理端口（失效即断网）。不改系统代理、DNS、路由或时区。
 旧 fingerprint.json 中的 proxy 字段仅作历史数据保留，不再读取或应用。
 
   .\fp.ps1 -Name 环境01
   .\fp.ps1 -Name 环境01 -Url https://claude.ai/
+  .\fp.ps1 -Ui                      打开图形界面（见 fp-ui.ps1）
 
 定位权限被拒绝；WebRTC 禁止非代理 UDP，部分通话可能不可用。
 DNS 和公网出口由系统 / TUN 决定，本工具不保证匿名或自动防止系统直连。
+
+存在 chromium-privacy-150 隐私内核时启用自然模式：Canvas 读回、音频、ClientRects 都不加噪
+（配置写 "canvas": "noise" 可恢复），改由每个环境固定的 --text-contrast / --text-gamma
+产生真实渲染差异；navigator.deviceMemory 取本机真实档位以便与
+Device-Memory 请求头一致；CPU 线程数取常见值。新环境把这些值写进 fingerprint.json，
+已有环境按种子派生、不改写配置文件。
+
+fingerprint.json 还可以设（缺失时启动参数与以前逐字节相同）：gpu（real 真实显卡 / seed 按种子档案）、
+fullVersion（engine 完整版本号与内核一致 / seed 按种子）、localProxy、requireProxy（没有系统代理、也没有接管外网路由的 TUN 就不打开）、
+engine（固定使用的内核，不存在时不回退）。时区和语言必须是内核认识的值（data\timezones.txt、内核 locales\），
+否则拒绝启动：内核遇到不认识的值会悄悄回落到本机时区 / 区域。每次启动后写 profiles\<名称>\state.json。
 #>
 [CmdletBinding()]
 param(
@@ -17,39 +29,134 @@ param(
     [string]$Lang,
     [ValidateSet('windows', 'macos', 'linux')]
     [string]$Platform,
+    # 只接受内核认识的品牌（区分大小写）；none 表示不指定
+    [ValidateScript({ if ($_ -cin 'none', 'Chrome', 'Edge') { $true } else { throw "只能是 none、Chrome 或 Edge（区分大小写）：$_" } })]
     [string]$Brand,
     [long]$Seed = 0,
-    [string[]]$Url
+    [string[]]$Url,
+    # 图形界面（fp-ui.ps1）；-NoBrowser 只启动本机服务并打印界面地址，供调试和测试
+    [switch]$Ui,
+    [switch]$NoBrowser
 )
 
 $ErrorActionPreference = 'Stop'
-$Interactive = -not $Name
+$Interactive = -not $Name -and -not $Ui
 trap {
     Write-Host "出错：$_" -ForegroundColor Red
+    # 图形界面从隐藏的控制台启动：启动失败时弹窗说明，否则什么也看不到
+    if ($Ui -and -not $NoBrowser) {
+        try { Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show("$_", '指纹浏览器') } catch {}
+    }
     if ($Interactive) { Read-Host '按回车关闭' | Out-Null }
     exit 1
 }
 
 $Root        = $PSScriptRoot
-$Chrome      = Join-Path $Root 'chromium\chrome.exe'
 $ProfilesDir = Join-Path $Root 'profiles'
 $PrivacyExtension = Join-Path $Root 'extensions\claude-privacy'
+$DataDir     = Join-Path $Root 'data'
 $CanvasChrome = Join-Path $Root 'chromium-canvas-fixed-150\chrome.exe'
 $FullFixedChrome = Join-Path $Root 'chromium-canvas-font-fixed-150\chrome.exe'
+$PrivacyChrome = Join-Path $Root 'chromium-privacy-150\chrome.exe'
 
+function New-FpError([string]$Code, [string]$Message) {
+    # 带类别的异常：命令行照常打印 $Message；图形界面的本机服务按类别回报
+    # （INVALID_CONFIG、INVALID_URL、RUNNING、NOT_FOUND、PROXY_DOWN、NO_PROXY、ENGINE_MISSING、ENGINE_MISMATCH）。
+    $e = New-Object System.Exception $Message
+    $e.Data['FpCode'] = $Code
+    return $e
+}
+
+# ---------- 内核 ----------
 # 只有安装了独立修复内核才启用 Canvas；原版 150 仍保持禁用。
-$DisableSpoofing = 'canvas'
-$EngineLabel = '原版内核（Canvas 已禁用）'
-if (Test-Path -LiteralPath $FullFixedChrome) {
-    $Chrome = $FullFixedChrome
-    $DisableSpoofing = ''
-    $EngineLabel = '150 修复内核（Canvas + CJK 字体隐藏）'
+# 隐私内核额外隐藏系统 UI 字体名、非 --lang 语言的语音、语言包 CJK 字体，不再随机隐藏 Windows 自带字体，
+# 并启用“自然模式”：Canvas / 音频 / ClientRects 不加噪，改用每个环境固定的文字渲染 contrast/gamma 产生真实的渲染差异。
+# 没有固定内核（engine 字段）的环境按下面的顺序自动选择（与以前相同）。
+$FpEngineTable = @(
+    [pscustomobject]@{ Id = 'chromium-privacy-150'; NaturalMode = $true; CanvasRepaired = $true; BaseSpoofing = ''
+                       Label = '150 隐私内核（自然模式 + 字体 / 系统字体 / 语音隐藏）' }
+    [pscustomobject]@{ Id = 'chromium-canvas-font-fixed-150'; NaturalMode = $false; CanvasRepaired = $true; BaseSpoofing = ''
+                       Label = '150 修复内核（Canvas + CJK 字体隐藏）' }
+    [pscustomobject]@{ Id = 'chromium-canvas-fixed-150'; NaturalMode = $false; CanvasRepaired = $true; BaseSpoofing = ''
+                       Label = '150 修复内核（Canvas）' }
+    [pscustomobject]@{ Id = 'chromium'; NaturalMode = $false; CanvasRepaired = $false; BaseSpoofing = 'canvas'
+                       Label = '原版内核（Canvas 已禁用）' }
+)
+$FpEngineIds = [string[]]@($FpEngineTable | ForEach-Object { $_.Id })
+
+function Get-FpEngineInfo([string]$Id) {
+    foreach ($e in $FpEngineTable) { if ($e.Id -ceq $Id) { return $e } }
+    return $null
 }
-elseif (Test-Path -LiteralPath $CanvasChrome) {
-    $Chrome = $CanvasChrome
-    $DisableSpoofing = ''
-    $EngineLabel = '150 修复内核（Canvas）'
+
+function Test-FpEngineId($Value) {
+    # engine 字段：缺失、null 或 '' 表示自动，否则必须是四个内核 id 之一（区分大小写）
+    return ($null -eq $Value -or ($Value -is [string] -and ($Value -eq '' -or $FpEngineIds -ccontains $Value)))
 }
+
+function Resolve-FpEngine($cfg) {
+    # 环境实际用的内核 { Id, Dir, Chrome, Label, NaturalMode, CanvasRepaired, BaseSpoofing }：engine 字段固定的内核，
+    # 没有固定就按上面的顺序自动选。固定的内核没有 chrome.exe 时抛 ENGINE_MISSING，不会改用别的内核。
+    $pinned = $null
+    if ($null -ne $cfg) { $pinned = $cfg.engine }
+    if (-not (Test-FpEngineId $pinned)) {
+        throw (New-FpError 'INVALID_CONFIG' "engine 无效：$pinned。只能留空（自动）或是 $($FpEngineIds -join '、') 之一。")
+    }
+    foreach ($info in $FpEngineTable) {
+        $dir = Join-Path $Root $info.Id
+        $engine = [pscustomobject]@{
+            Id = $info.Id; Dir = $dir; Chrome = (Join-Path $dir 'chrome.exe'); Label = $info.Label
+            NaturalMode = $info.NaturalMode; CanvasRepaired = $info.CanvasRepaired; BaseSpoofing = $info.BaseSpoofing
+        }
+        if ($pinned) {
+            if ($info.Id -cne $pinned) { continue }
+            if (-not (Test-Path -LiteralPath $engine.Chrome)) {
+                throw (New-FpError 'ENGINE_MISSING' "固定使用的内核 $pinned 不存在（找不到 $($engine.Chrome)）。不会改用其他内核：请安装这个内核，或把内核改回自动。")
+            }
+            return $engine
+        }
+        if ($info.Id -ceq 'chromium' -or (Test-Path -LiteralPath $engine.Chrome)) { return $engine }
+    }
+}
+
+function Get-FpEngineVersion([string]$EngineDir) {
+    # 内核版本：目录里唯一的 <版本>.manifest 文件名，否则 chrome.exe 的 ProductVersion；都取不到返回 $null。
+    if (-not $EngineDir) { return $null }
+    try {
+        $found = @(Get-ChildItem -LiteralPath $EngineDir -File -ErrorAction Stop | Where-Object { $_.Name -match '^[0-9]+(\.[0-9]+){3}\.manifest\z' })
+        if ($found.Count -eq 1) { return $found[0].Name.Substring(0, $found[0].Name.Length - '.manifest'.Length) }
+        $version = [string](Get-Item -LiteralPath (Join-Path $EngineDir 'chrome.exe') -ErrorAction Stop).VersionInfo.ProductVersion
+        if ($version -cmatch '^[0-9]+(\.[0-9]+){3}\z') { return $version }
+    } catch {}
+    return $null
+}
+
+function Get-FpEngineCheck($Engine) {
+    # 内核目录里的构建清单 fp-engine.json（tools\repair_canvas.py 写）：'ok' = id 与目录名、chrome.dll 大小都相符；
+    # 'unverified' = 没有清单（旧构建，照常启动）；'mismatch' = 有清单但对不上或读不了（拒绝启动）。不算哈希。
+    # 参数是 Resolve-FpEngine 的结果，也可以直接给内核 id。
+    if ($Engine -is [string]) {
+        if (-not (Get-FpEngineInfo $Engine)) { throw (New-FpError 'INVALID_CONFIG' "没有内核 $Engine") }
+        $Engine = [pscustomobject]@{ Id = $Engine; Dir = (Join-Path $Root $Engine) }
+    }
+    $file = Join-Path $Engine.Dir 'fp-engine.json'
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return 'unverified' }
+    try {
+        $manifest = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+        $size = (Get-Item -LiteralPath (Join-Path $Engine.Dir 'chrome.dll') -ErrorAction Stop).Length
+        if ($manifest -is [System.Management.Automation.PSCustomObject] -and $manifest.id -is [string] -and $manifest.id -eq $Engine.Id -and
+            ($manifest.chromeDllSize -is [int] -or $manifest.chromeDllSize -is [long]) -and [long]$manifest.chromeDllSize -eq $size) { return 'ok' }
+    } catch {}
+    return 'mismatch'
+}
+
+# 自动选出的内核：命令行菜单显示它，图形界面窗口也用它
+$AutoEngine      = Resolve-FpEngine $null
+$Chrome          = $AutoEngine.Chrome
+$DisableSpoofing = $AutoEngine.BaseSpoofing
+$CanvasRepaired  = $AutoEngine.CanvasRepaired
+$NaturalMode     = $AutoEngine.NaturalMode
+$EngineLabel     = $AutoEngine.Label
 
 if (-not (Test-Path -LiteralPath $Chrome)) { throw "找不到 $Chrome" }
 foreach ($file in @('manifest.json', 'rules.json')) {
@@ -57,16 +164,27 @@ foreach ($file in @('manifest.json', 'rules.json')) {
         throw "缺少内置防护文件 $file，请重新运行 install.ps1；未启动浏览器。"
     }
 }
+# 时区名单（install.ps1 一起安装）：缺了就无法校验时区。显卡档案 data\gpu_profiles_150.json 只用来给自检页算 WebGL 预期值，
+# 缺了或读不了时照常启动，只提醒（见 Get-FpGpuProfile）。
+foreach ($file in @('timezones.txt')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $DataDir $file) -PathType Leaf)) {
+        throw "缺少数据文件 data\$file，请重新运行 install.ps1；未启动浏览器。"
+    }
+}
 New-Item -ItemType Directory -Path $ProfilesDir -Force | Out-Null
 
 function Read-Config([string]$dir) {
+    # -LiteralPath：环境名可以含 [ ]，按通配符解析会读到别的环境
     $f = Join-Path $dir 'fingerprint.json'
-    if (Test-Path $f) { return (Get-Content $f -Raw -Encoding UTF8 | ConvertFrom-Json) }
+    if (Test-Path -LiteralPath $f) { return (Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json) }
     return $null
 }
 
 function Save-Config([string]$dir, $cfg) {
-    $json = $cfg | ConvertTo-Json
+    # 只写 JSON 对象（[pscustomobject] 在 5.1 里其实是 PSObject，什么都能过，所以写全名）；
+    # 深度给足，旧配置里嵌套的字段原样保留，不被压成字符串。
+    if ($cfg -isnot [System.Management.Automation.PSCustomObject]) { throw (New-FpError 'INVALID_CONFIG' "拒绝写入 $dir\fingerprint.json：配置不是 JSON 对象。") }
+    $json = $cfg | ConvertTo-Json -Depth 100
     [IO.File]::WriteAllText((Join-Path $dir 'fingerprint.json'), $json, (New-Object Text.UTF8Encoding $false))
 }
 
@@ -100,16 +218,23 @@ function Protect-Profile([string]$data) {
     Set-Preference $prefs 'profile.content_settings.exceptions.geolocation' ([pscustomobject]@{})
     Set-Preference $prefs 'profile.default_content_setting_values.local_fonts' 2
     Set-Preference $prefs 'profile.content_settings.exceptions.local_fonts' ([pscustomobject]@{})
+    # 网页访问本机 / 局域网服务（如代理客户端的控制端口）默认询问；这里直接拒绝并清除以前的授权。
+    foreach ($setting in 'local_network_access', 'local_network', 'loopback_network') {
+        Set-Preference $prefs "profile.default_content_setting_values.$setting" 2
+        Set-Preference $prefs "profile.content_settings.exceptions.$setting" ([pscustomobject]@{})
+    }
     Set-Preference $prefs 'webrtc.ip_handling_policy' 'disable_non_proxied_udp'
     Set-Preference $prefs 'webrtc.ip_handling_url' @()
     Set-Preference $prefs 'net.network_prediction_options' 2
     [IO.File]::WriteAllText($file, ($prefs | ConvertTo-Json -Depth 100), (New-Object Text.UTF8Encoding $false))
 }
 
-function Get-NetworkProxySummary {
+function Get-FpNetworkSummary {
+    # 本机网络（只读）：系统代理、PAC、常见 TUN 网卡、IPv6 是否绕过 TUN、系统代理里的 socks=。
     $hasSysProxy = $false
     $proxyServer = ''
     $hasPac = $false
+    $pacUrl = ''
     $tuns = @()
     try {
         $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Internet Settings')
@@ -124,6 +249,7 @@ function Get-NetworkProxySummary {
                 }
                 if (-not [string]::IsNullOrWhiteSpace($pac)) {
                     $hasPac = $true
+                    $pacUrl = $pac
                 }
             } finally { $regKey.Close() }
         }
@@ -139,13 +265,65 @@ function Get-NetworkProxySummary {
             }
         }
     } catch {}
+    # 只读：访问外网的 IPv4 流量实际从哪张网卡出去（Find-NetRoute 只查路由表，不发包）。TUN 网卡只有接管了这条路由才算
+    # 经过 TUN：Tailscale、ZeroTier 这类组网 VPN 常驻，却只接管组网流量。查不到时当作没有接管。
+    $tunRoute = $false
+    if ($tuns.Count -gt 0) {
+        try {
+            $hop = @(Find-NetRoute -RemoteIPAddress '1.1.1.1' -ErrorAction Stop | Where-Object { $_.InterfaceAlias }) | Select-Object -First 1
+            $tunRoute = [bool]($hop -and $tuns -contains $hop.InterfaceAlias)
+        } catch {}
+    }
+    # 只读：看 IPv6 流量实际从哪张网卡出去（路由表），不发包、不改设置。
+    # TUN 持有 ::/1 + 8000::/1，或持有度量最低的 ::/0，才算接管了 IPv6。
+    $ipv6Nics = @()
+    if ($tuns.Count -gt 0) {
+        try {
+            $metrics = @{}
+            foreach ($i in @(Get-NetIPInterface -AddressFamily IPv6 -ErrorAction Stop)) { $metrics[[int]$i.ifIndex] = [int]$i.InterfaceMetric }
+            $tunSplit = $false
+            $best = $null
+            foreach ($r in @(Get-NetRoute -AddressFamily IPv6 -ErrorAction Stop)) {
+                if ($r.DestinationPrefix -notin '::/0', '::/1', '8000::/1') { continue }
+                $isTun = $tuns -contains $r.InterfaceAlias
+                if ($r.DestinationPrefix -ne '::/0') {
+                    if ($isTun) { $tunSplit = $true }
+                    continue
+                }
+                $metric = [int]$r.RouteMetric + [int]$metrics[[int]$r.ifIndex]
+                if ($null -eq $best -or $metric -lt $best.Metric) {
+                    $best = [pscustomobject]@{ Alias = $r.InterfaceAlias; Metric = $metric; Tun = $isTun }
+                }
+            }
+            if (-not $tunSplit -and $best -and -not $best.Tun) {
+                $global = @(Get-NetIPAddress -AddressFamily IPv6 -InterfaceAlias $best.Alias -ErrorAction Stop |
+                    Where-Object { $_.IPAddress -notmatch '^(fe80|fc|fd|::1$)' -and "$($_.AddressState)" -eq 'Preferred' })
+                if ($global.Count -gt 0) { $ipv6Nics += $best.Alias }
+            }
+        } catch {}
+    }
+    # WinINet 的 "socks=" 在 Chromium 中按 SOCKS4 处理：域名在本机解析，DNS 不经代理。
+    # 有 socks= 时 WebSocket 优先走它；没有 https= 时 HTTPS 也会回退到它。
+    $socks = $hasSysProxy -and ($proxyServer -match '(^|;)\s*socks=')
+    $socksHttps = $socks -and ($proxyServer -notmatch '(^|;)\s*https=')
     return [pscustomobject]@{
         SystemProxy   = $hasSysProxy
         ProxyServer   = $proxyServer
         Pac           = $hasPac
+        PacUrl        = $pacUrl
         TunAdapters   = $tuns
+        TunRoute      = $tunRoute
         HasProxyOrTun = ($hasSysProxy -or $hasPac -or $tuns.Count -gt 0)
+        Ipv6Bypass    = ($ipv6Nics.Count -gt 0)
+        Ipv6Nics      = $ipv6Nics
+        Socks         = $socks
+        SocksHttps    = $socksHttps
     }
+}
+
+# 测试包装可以先定义 Get-NetworkProxySummary 注入合成的网络状态；没有定义时读本机实际状态。
+if (-not (Get-Command Get-NetworkProxySummary -ErrorAction SilentlyContinue)) {
+    function Get-NetworkProxySummary { return Get-FpNetworkSummary }
 }
 
 function Get-ConsistencyWarnings($cfg, $net) {
@@ -156,7 +334,345 @@ function Get-ConsistencyWarnings($cfg, $net) {
     if ($net -and -not $net.HasProxyOrTun) {
         $warnings += '未检测到开启的 Windows 系统代理或常见 TUN 虚拟网卡，当前流量可能直连。'
     }
+    if ($net -and $net.Ipv6Bypass -and -not $net.SystemProxy) {
+        $warnings += ("IPv6 默认路由走网卡 {0}（有公网 IPv6），没有经过 TUN：未开系统代理时，支持 IPv6 的网站（含 claude.ai）可能绕过 TUN 直连并看到真实 IPv6。请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6。" -f ($net.Ipv6Nics -join ', '))
+    }
+    if ($net -and $net.Socks) {
+        $scope = if ($net.SocksHttps) { 'HTTPS 和 WebSocket' } else { 'WebSocket' }
+        $warnings += "系统代理含 socks=（$($net.ProxyServer)）：Chromium 按 SOCKS4 使用，$scope 连接的域名会在本机解析，DNS 可能不经代理。建议只用代理软件的 HTTP / 混合端口。"
+    }
     return $warnings
+}
+
+function Get-FpRequireProxyBlock($Net) {
+    # requireProxy（没有本机代理时）按网络摘要能不能打开：返回拒绝原因，能打开时返回 ''。
+    # 系统代理：Chromium 把流量全交给它，代理软件没开时连接报错而不是直连。TUN：只有访问外网的路由经过它（TunRoute）才算，
+    # 而且 IPv6 不能绕过它。只有 PAC 不算：脚本可能对网站返回 DIRECT，代理软件没开、取不到脚本时 Chromium 也会直连。
+    if ($Net.SystemProxy -eq $true) { return '' }
+    $tuns = @($Net.TunAdapters | Where-Object { $_ })
+    if ($tuns.Count -gt 0 -and $Net.TunRoute -eq $true) {
+        if ($Net.Ipv6Bypass -eq $true) {
+            return ("IPv6 默认路由走网卡 {0}，没有经过 TUN，按设置不打开：支持 IPv6 的网站会看到真实 IPv6。请在代理软件开启 IPv6 接管，或在该网卡关闭 IPv6。" -f (@($Net.Ipv6Nics) -join ', '))
+        }
+        return ''
+    }
+    if ($tuns.Count -gt 0) {
+        return "检测到 TUN 网卡 $($tuns -join ', ')，但访问外网的路由不经过它（例如 Tailscale、ZeroTier 只接管组网流量），按设置不打开"
+    }
+    if ($Net.Pac -eq $true) {
+        return '只检测到 PAC 自动代理，按设置不打开：PAC 可能让网站直连（脚本返回 DIRECT，或代理软件没开、取不到脚本时）'
+    }
+    return '没有检测到系统代理、PAC 或 TUN，按设置不打开'
+}
+
+# ---------- 内核名单：时区、语言包、显卡档案 ----------
+function Get-FpTimezones {
+    # 内核 --timezone 认可的时区名（data\timezones.txt，由 tools\zones_150.py 在无头内核里逐个核对后生成），区分大小写
+    if ($null -eq $script:FpTimezoneSet) {
+        $names = [string[]]@([IO.File]::ReadAllLines((Join-Path $DataDir 'timezones.txt'), [Text.Encoding]::UTF8) |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        $fold = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($n in $names) { [void]$set.Add($n); $fold[$n] = $n }
+        $script:FpTimezoneNames = $names
+        $script:FpTimezoneFold = $fold
+        $script:FpTimezoneSet = $set
+    }
+    return $script:FpTimezoneNames
+}
+
+function Test-FpTimezone($Value) {
+    # 返回 '' 或错误提示。先过原来的字符集（防注入），再区分大小写精确命中内核名单：
+    # 内核遇到不认识的名字不报错，而是悄悄回落到本机时区。
+    $null = Get-FpTimezones
+    $hint = $null
+    if ($Value -is [string] -and $Value -cmatch '^[A-Za-z0-9_+/-]+\z') {
+        if ($script:FpTimezoneSet.Contains($Value)) { return '' }
+        [void]$script:FpTimezoneFold.TryGetValue($Value, [ref]$hint)
+    }
+    $message = "时区「$Value」内核不认识，会悄悄回落到本机时区"
+    if ($hint) { $message += "（正确写法：$hint）" }
+    return $message
+}
+
+function Get-FpLocales([string]$EngineDir) {
+    # 内核 locales\ 下的语言包名（不含 .pak，按字母排序）；目录不存在时为空
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    $dir = if ($EngineDir) { Join-Path $EngineDir 'locales' } else { $null }
+    if ($dir -and (Test-Path -LiteralPath $dir -PathType Container)) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue)) {
+            if ($f.Name -match '^(.+)\.pak\z') { $names.Add($Matches[1]) }
+        }
+    }
+    $names.Sort([StringComparer]::Ordinal)
+    return [string[]]$names.ToArray()
+}
+
+function Test-FpLang($Value, [string]$EngineDir) {
+    # 返回 '' 或错误提示。--lang 要在这个环境实际用的内核 locales\ 里有语言包，否则 Intl 回落到本机区域：
+    # 有 <lang>.pak 或 <主语言>.pak，或主语言是 en / es / pt / zh 且有任一 <主语言>-*.pak（Chromium 会映射到地区包）。
+    if ($Value -is [string] -and $Value -cmatch '^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}\z') {
+        $locales = @(Get-FpLocales $EngineDir)
+        $primary = $Value.Split('-')[0]
+        if ($locales -contains $Value -or $locales -contains $primary) { return '' }
+        if (($primary -in @('en', 'es', 'pt', 'zh')) -and @($locales | Where-Object { $_ -like "$primary-*" }).Count -gt 0) { return '' }
+    }
+    return "语言「$Value」内核没有对应语言包，Intl 会回落到本机区域"
+}
+
+function Get-FpGpuProfile($Seed, [string]$Platform) {
+    # gpu 为 seed 时内核按种子给的 WebGL 档案 { vendor, renderer }（data\gpu_profiles_150.json）：
+    # windows 或不传平台取 uint64(seed) % 13，macos 取 % 6；linux 不伪装（真实显卡），返回 $null。
+    # 这张表只用来给自检页算预期值、不影响启动参数：缺了、读不了或内容不对时也返回 $null（不抛异常，不挡启动）。
+    if (-not (Test-Seed $Seed)) { return $null }
+    $p = "$Platform".ToLowerInvariant()
+    if ($p -eq '' -or $p -eq 'windows') { $key = 'windows' } elseif ($p -eq 'macos') { $key = 'macos' } else { return $null }
+    if ($null -eq $script:FpGpuProfiles) {
+        try { $script:FpGpuProfiles = Get-Content -LiteralPath (Join-Path $DataDir 'gpu_profiles_150.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json }
+        catch { return $null }
+    }
+    if ($script:FpGpuProfiles -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+    $table = @($script:FpGpuProfiles.$key)
+    if ($table.Count -eq 0) { return $null }
+    $entry = $table[[int]([long]"$Seed" % $table.Count)]
+    if (-not ($entry.vendor -is [string] -and $entry.vendor -and $entry.renderer -is [string] -and $entry.renderer)) { return $null }
+    return [pscustomobject]@{ vendor = $entry.vendor; renderer = $entry.renderer }
+}
+
+# ---------- 本机代理与启动状态 ----------
+function Get-FpLocalProxyPort($Value) {
+    # localProxy 的端口：只接受 http:// 或 socks5:// 加 127.0.0.1:端口（1–65535），否则返回 0。
+    # 只指向本机端口：凭据和远程主机留在代理客户端里，不会出现在进程命令行上。
+    if ($Value -is [string] -and $Value -cmatch '^(http|socks5)://127\.0\.0\.1:([1-9][0-9]{0,4})\z') {
+        $port = [int]$Matches[2]
+        if ($port -le 65535) { return $port }
+    }
+    return 0
+}
+
+# 测试包装可以先定义同名函数替换它（只在未定义时定义）。
+if (-not (Get-Command Test-FpLocalPort -ErrorAction SilentlyContinue)) {
+    function Test-FpLocalPort([int]$Port) {
+        # 本机代理端口是否在监听：只连 127.0.0.1，700 ms 内连不上就算没有，不联网。
+        $client = New-Object System.Net.Sockets.TcpClient
+        try { return [bool]($client.ConnectAsync([Net.IPAddress]::Loopback, $Port).Wait(700) -and $client.Connected) }
+        catch { return $false }
+        finally { $client.Close() }
+    }
+}
+
+function Get-FpSharedExitProfiles($Processes, [string]$Proxy, [string]$ExceptDir) {
+    # 命令行里有相同 --proxy-server=<值> 的其他正在运行的环境（本安装 profiles 下的）：出口相同，网站可以据此关联
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    $token = '(^|\s)' + [regex]::Escape("--proxy-server=$Proxy") + '(\s|$)'
+    $root = [IO.Path]::GetFullPath($ProfilesDir).TrimEnd('\')
+    $self = [IO.Path]::GetFullPath($ExceptDir).TrimEnd('\')
+    foreach ($p in @($Processes)) {
+        $line = [string]$p.CommandLine
+        if ($line -notmatch $token) { continue }
+        $m = [regex]::Match($line, '--user-data-dir="([^"]+)"')
+        if (-not $m.Success) { continue }
+        try { $data = [IO.Path]::GetFullPath($m.Groups[1].Value).TrimEnd('\') } catch { continue }
+        $dir = [IO.Path]::GetDirectoryName($data)
+        if ([IO.Path]::GetFileName($data) -ne 'data' -or [IO.Path]::GetDirectoryName($dir) -ne $root -or $dir -eq $self) { continue }
+        $name = [IO.Path]::GetFileName($dir)
+        if (-not $names.Contains($name)) { $names.Add($name) }
+    }
+    return [string[]]$names.ToArray()
+}
+
+function Read-FpLaunchState([string]$Dir) {
+    # profiles\<名称>\state.json → { lastLaunched, engine, engineVersion }；读不了或格式不对返回 $null（当作没有）
+    try {
+        $file = Join-Path $Dir 'state.json'
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
+        $s = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($s -is [System.Management.Automation.PSCustomObject] -and ($s.lastLaunched -is [int] -or $s.lastLaunched -is [long]) -and
+            $s.engine -is [string] -and $s.engine -and ($null -eq $s.engineVersion -or $s.engineVersion -is [string])) {
+            return [pscustomobject]@{ lastLaunched = [long]$s.lastLaunched; engine = $s.engine; engineVersion = $s.engineVersion }
+        }
+    } catch {}
+    return $null
+}
+
+function Write-FpLaunchState([string]$Dir, $Engine, $Version) {
+    # 成功启动后记下时间（毫秒）和内核（UTF-8 无 BOM）：下次换了内核时提醒，界面显示“最近打开”。
+    $state = [ordered]@{ lastLaunched = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); engine = $Engine.Id; engineVersion = $Version }
+    [IO.File]::WriteAllText((Join-Path $Dir 'state.json'), (ConvertTo-Json -InputObject $state -Compress), (New-Object Text.UTF8Encoding $false))
+}
+
+# ---------- 自然模式身份参数（隐私内核） ----------
+$Invariant = [Globalization.CultureInfo]::InvariantCulture
+# contrast 与真实 Chrome 一致限制在 [0, 1]（Skia 按 1/255 量化，超过 1 会回绕）；gamma 用 ClearType 的 1.2-2.2，
+# 步长 0.05（更细的 gamma 差异不一定改变渲染）。共 61 x 21 = 1281 种组合。
+$ContrastGrid = @(0..60 | ForEach-Object { [math]::Round(0.40 + 0.01 * $_, 2) })
+$GammaGrid = @(0..20 | ForEach-Object { [math]::Round(1.20 + 0.05 * $_, 2) })
+# 常见的逻辑处理器数量及大致权重（Windows 桌面 Chrome）；只取不超过本机真实数量的值。
+$ConcurrencyValues = @(4, 6, 8, 12, 16, 20, 24, 32)
+$ConcurrencyWeights = @(12, 5, 30, 18, 22, 5, 4, 4)
+
+function Get-SeedHash([long]$seed, [string]$salt) {
+    # 只用于从种子稳定派生参数（相邻种子也充分打散），取 SHA-256 前 4 字节，不用于校验。
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("$seed|$salt")) } finally { $sha.Dispose() }
+    return [long][BitConverter]::ToUInt32($digest, 0)
+}
+
+function Format-Number([double]$value) { return $value.ToString('0.##', $Invariant) }
+
+function Get-RealDeviceMemory {
+    # 与 Chromium ApproximatedDeviceMemory 相同：物理内存取最近的 2 的幂（GB），范围 0.25-32。
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    $mb = [long]([Microsoft.VisualBasic.Devices.ComputerInfo]::new().TotalPhysicalMemory / 1MB)
+    $lower = [long]1
+    while ($lower * 2 -le $mb) { $lower *= 2 }
+    $upper = $lower * 2
+    $approx = if (($mb - $lower) -le ($upper - $mb)) { $lower } else { $upper }
+    return [math]::Min(32.0, [math]::Max(0.25, $approx / 1024.0))
+}
+
+function Get-ConcurrencyChoices {
+    $cpu = [Environment]::ProcessorCount
+    $choices = @($ConcurrencyValues | Where-Object { $_ -le $cpu })
+    if ($choices.Count -eq 0) { $choices = @($cpu) }
+    return $choices
+}
+
+function Get-DerivedConcurrency([long]$seed) {
+    # 已有环境：保留内核按种子给出的值（常见值不变），少见值（10/14/18/22/26/28/30）就近改成常见值。
+    $choices = Get-ConcurrencyChoices
+    $upstream = (($seed % 13) + 4) * 2
+    if ($choices -contains $upstream) { return $upstream }
+    $best = $choices[0]
+    foreach ($c in $choices) { if ([math]::Abs($c - $upstream) -lt [math]::Abs($best - $upstream)) { $best = $c } }
+    return $best
+}
+
+function New-Concurrency([long]$seed) {
+    $cpu = [Environment]::ProcessorCount
+    $total = 0
+    for ($i = 0; $i -lt $ConcurrencyValues.Count; $i++) {
+        if ($ConcurrencyValues[$i] -le $cpu) { $total += $ConcurrencyWeights[$i] }
+    }
+    if ($total -le 0) { return (Get-ConcurrencyChoices)[0] }
+    $pick = (Get-SeedHash $seed 'hardwareConcurrency') % $total
+    for ($i = 0; $i -lt $ConcurrencyValues.Count; $i++) {
+        if ($ConcurrencyValues[$i] -gt $cpu) { continue }
+        $pick -= $ConcurrencyWeights[$i]
+        if ($pick -lt 0) { return $ConcurrencyValues[$i] }
+    }
+    return (Get-ConcurrencyChoices)[-1]
+}
+
+function Get-DerivedTextParams([long]$seed) {
+    return [pscustomobject]@{
+        Contrast = $ContrastGrid[(Get-SeedHash $seed 'textContrast') % $ContrastGrid.Count]
+        Gamma    = $GammaGrid[(Get-SeedHash $seed 'textGamma') % $GammaGrid.Count]
+    }
+}
+
+function Test-NumberInRange($value, [double]$min, [double]$max) {
+    $n = 0.0
+    if ($null -eq $value -or -not [double]::TryParse([string]$value, [Globalization.NumberStyles]::Float, $Invariant, [ref]$n)) { return $false }
+    return ($n -ge $min -and $n -le $max)
+}
+
+function Get-TextParams($cfg) {
+    $derived = Get-DerivedTextParams ([long]$cfg.seed)
+    $contrast = if (Test-NumberInRange $cfg.textContrast 0 1) { [double]$cfg.textContrast } else { $derived.Contrast }
+    $gamma = if (Test-NumberInRange $cfg.textGamma 1 2.2) { [double]$cfg.textGamma } else { $derived.Gamma }
+    return [pscustomobject]@{ Contrast = $contrast; Gamma = $gamma }
+}
+
+function Test-StoredTextParams($cfg) {
+    return (Test-NumberInRange $cfg.textContrast 0 1) -and (Test-NumberInRange $cfg.textGamma 1 2.2)
+}
+
+function Test-Seed($value) {
+    # 只接受纯数字文本：TryParse 还会放过首尾空白、正号和末尾的 NUL（NUL 会截断整条启动命令行）。
+    $n = 0L
+    return ($null -ne $value -and ($value -is [string] -or $value -is [ValueType]) -and
+            "$value" -cmatch '^[1-9][0-9]{0,18}\z' -and [long]::TryParse("$value", [ref]$n))
+}
+
+function Get-EffectiveTextParams($cfg, $natural = $NaturalMode) {
+    # 实际传给内核的文字参数：noise 环境一律不传（保留旧的像素噪声表现）；保存过就用保存值；
+    # 否则只有隐私内核的环境才按种子派生。$natural：这个环境实际用的内核是否自然模式（默认看自动选出的内核）。
+    if ($cfg.canvas -eq 'noise') { return $null }
+    if (Test-StoredTextParams $cfg) { return Get-TextParams $cfg }
+    if ($natural) { return Get-TextParams $cfg }
+    return $null
+}
+
+function Test-FpEngineNatural($cfg, [bool]$auto) {
+    # 环境实际用的内核是否自然模式：看 engine 字段（不检查是否存在），没有固定或值无效时用自动选出的内核
+    if ($cfg.engine -is [string] -and $cfg.engine) {
+        $info = Get-FpEngineInfo $cfg.engine
+        if ($info) { return [bool]$info.NaturalMode }
+    }
+    return $auto
+}
+
+function Get-OtherTextParams([string]$exceptDir) {
+    # 其他环境实际使用的组合（按各自的内核判断是否自然模式）；读不了、种子不是正整数的配置跳过，不影响启动。
+    $used = @{}
+    $self = [IO.Path]::GetFullPath($exceptDir).TrimEnd('\')
+    $auto = [bool](Resolve-FpEngine $null).NaturalMode
+    foreach ($d in @(Get-ChildItem -LiteralPath $ProfilesDir -Directory -ErrorAction SilentlyContinue)) {
+        if ([IO.Path]::GetFullPath($d.FullName).TrimEnd('\') -eq $self) { continue }
+        try {
+            $other = Read-Config $d.FullName
+            if (-not $other -or -not (Test-Seed $other.seed)) { continue }
+            $p = Get-EffectiveTextParams $other (Test-FpEngineNatural $other $auto)
+            if ($p) { $used["$(Format-Number $p.Contrast)/$(Format-Number $p.Gamma)"] = $d.Name }
+        } catch { continue }
+    }
+    return $used
+}
+
+function New-TextParams([long]$seed, [string]$exceptDir) {
+    # 新环境挑一组未被其他环境使用的 contrast/gamma，避免 Canvas 文字渲染相同。
+    $used = Get-OtherTextParams $exceptDir
+    $total = $ContrastGrid.Count * $GammaGrid.Count
+    $start = (Get-SeedHash $seed 'textParams') % $total
+    for ($i = 0; $i -lt $total; $i++) {
+        $k = ($start + $i) % $total
+        $c = $ContrastGrid[[int]($k % $ContrastGrid.Count)]
+        $g = $GammaGrid[[int][math]::Floor($k / $ContrastGrid.Count)]
+        if (-not $used.ContainsKey("$(Format-Number $c)/$(Format-Number $g)")) {
+            return [pscustomobject]@{ Contrast = $c; Gamma = $g }
+        }
+    }
+    return Get-DerivedTextParams $seed
+}
+
+function Reset-IdentityFields($cfg, [string]$dir) {
+    # 换种子即换身份：已保存的 CPU / 文字渲染参数一起重新生成，没保存的会随新种子派生。
+    # macos 环境的 CPU 由内核按 Apple 机型表给出，不再保存 Windows 取值。
+    if ($cfg.PSObject.Properties['hardwareConcurrency']) {
+        if ($cfg.platform -eq 'macos') { $cfg.PSObject.Properties.Remove('hardwareConcurrency') }
+        else { $cfg.hardwareConcurrency = New-Concurrency ([long]$cfg.seed) }
+    }
+    if ($cfg.PSObject.Properties['textContrast'] -or $cfg.PSObject.Properties['textGamma']) {
+        $text = New-TextParams ([long]$cfg.seed) $dir
+        $cfg | Add-Member -NotePropertyName textContrast -NotePropertyValue $text.Contrast -Force
+        $cfg | Add-Member -NotePropertyName textGamma -NotePropertyValue $text.Gamma -Force
+    }
+}
+
+function Get-VoiceLanguages {
+    # 只读注册表：Chromium 能打开 OneCore 语音类别就只用它（即使为空），打不开才退回 SAPI。
+    $root = 'HKLM:\SOFTWARE\Microsoft\Speech_OneCore\Voices'
+    if (-not (Test-Path -LiteralPath $root)) { $root = 'HKLM:\SOFTWARE\Microsoft\Speech\Voices' }
+    $langs = @()
+    foreach ($token in @(Get-ChildItem -LiteralPath (Join-Path $root 'Tokens') -ErrorAction SilentlyContinue)) {
+        try {
+            $value = (Get-ItemProperty -LiteralPath (Join-Path $token.PSPath 'Attributes') -Name Language -ErrorAction Stop).Language
+            $lcid = [Convert]::ToInt32((([string]$value) -split ';')[0], 16)
+            $langs += [Globalization.CultureInfo]::GetCultureInfo($lcid).TwoLetterISOLanguageName
+        } catch {}
+    }
+    return @($langs | Select-Object -Unique)
 }
 
 $TimezonePresets = @{
@@ -167,12 +683,326 @@ $TimezonePresets = @{
     '5' = 'Asia/Singapore'
 }
 
+# ---------- 读取 / 校验环境配置并组装启动参数（命令行、图形界面和自检页共用） ----------
+function Get-FpLaunchPlan {
+    # 返回 { Config, Dir, Data, Engine, Args, Expected, IsNew }，另带 Save、Identity、Warnings、LocalProxy、ProxyPort、
+    # RequireProxy 给 Start-FingerprintProfile。只做读取和校验：不写文件、不连端口、不启动进程；
+    # 任何检查不通过都抛出带类别的异常。Expected 是给自检页的预期值，不含种子和环境名。
+    [CmdletBinding()]
+    param(
+        [string]$Name,
+        [string]$Timezone,
+        [string]$Lang,
+        [string]$Platform,
+        [string]$Brand,
+        [long]$Seed = 0,
+        [string[]]$Url,
+        $Net
+    )
+    if (-not (Test-ProfileName $Name)) { throw (New-FpError 'INVALID_CONFIG' "环境名称不合法：$Name") }
+    $dir   = Join-Path $ProfilesDir $Name
+    try { $cfg = Read-Config $dir }
+    catch { throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 无法读取：$($_.Exception.Message)") }
+    # 文件在但不是 JSON 对象（空文件、null、0、[] 等）：不能当成新环境，否则会用新身份覆盖原配置、带着原来的 Cookie 启动
+    $isNew = -not (Test-Path -LiteralPath (Join-Path $dir 'fingerprint.json') -PathType Leaf)
+    if (-not $isNew -and $cfg -isnot [System.Management.Automation.PSCustomObject]) {
+        throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 不是 JSON 对象（可能是空文件）。请手动修复；没有修复前不会启动，也不会覆盖它。")
+    }
+    if ($isNew) {
+        $newSeed = $(if ($Seed) { $Seed } else { Get-Random -Minimum 1 -Maximum 2147483647 })
+        $newText = New-TextParams ([long]$newSeed) $dir
+        $cfg = [pscustomobject]@{
+            seed     = $newSeed
+            platform = 'windows'
+            brand    = 'Chrome'
+            timezone = 'America/New_York'
+            lang     = 'en-US'
+            hardwareConcurrency = New-Concurrency ([long]$newSeed)
+            textContrast = $newText.Contrast
+            textGamma    = $newText.Gamma
+            gpu          = 'real'
+            fullVersion  = 'engine'
+            created  = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        }
+        # macOS 伪装由内核按 Apple 机型表给 CPU 数，不写 Windows 取值。
+        if ($Platform -eq 'macos') { $cfg.PSObject.Properties.Remove('hardwareConcurrency') }
+        # 真实显卡只配 Windows：macOS / Linux 伪装不写 gpu（内核按种子档案）。
+        if ($Platform -eq 'macos' -or $Platform -eq 'linux') { $cfg.PSObject.Properties.Remove('gpu') }
+    }
+    elseif ($Seed -and "$Seed" -ne "$($cfg.seed)") {
+        $cfg.seed = $Seed
+        Reset-IdentityFields $cfg $dir
+    }
+
+    # 旧 proxy 字段不应用、不自动迁移；已有配置文件保持原样。
+    # 传进来的值会覆盖并保存；隐私相关字段在保存前验证。
+    $overrides = @{ timezone = $Timezone; lang = $Lang; platform = $Platform; brand = $Brand }
+    foreach ($k in $overrides.Keys) {
+        $v = $overrides[$k]
+        if ($v) { $cfg.$k = $(if ($v -eq 'none') { '' } else { $v }) }
+    }
+    # 这些值都会拼进启动参数：只接受字符串（数组、数字、对象一律拒绝），并且整串匹配。
+    if (-not ($cfg.timezone -is [string] -and $cfg.timezone -cmatch '^[A-Za-z0-9_+/-]+\z') -or
+        -not ($cfg.lang -is [string] -and $cfg.lang -cmatch '^[A-Za-z0-9-]+\z')) {
+        throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的时区或语言无效（timezone=$($cfg.timezone)，lang=$($cfg.lang)）：必须是固定的值，例如 America/New_York、en-US，不能使用 none 或跟随本机。")
+    }
+    if (-not (Test-Seed $cfg.seed)) {
+        throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中 seed 不是正整数：$($cfg.seed)。请改成数字，或用 [E] 输入 R 重新生成。")
+    }
+    # platform / brand 会原样拼进内核开关，而 Start-Process 按空格拼接参数、不加引号：
+    # 带空格的值（如 brand 写成 "Chrome --remote-debugging-port=9222"）会变成额外开关，所以只放行已知平台和简单品牌名。
+    if ($cfg.platform -is [string]) { $cfg.platform = $cfg.platform.ToLowerInvariant() }
+    if (($null -ne $cfg.platform -and $cfg.platform -isnot [string]) -or
+        "$($cfg.platform)" -cnotmatch '^(windows|macos|linux)?\z') {
+        throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中 platform 无效：$($cfg.platform)。只能是 windows、macos 或 linux。")
+    }
+    if (($null -ne $cfg.brand -and $cfg.brand -isnot [string]) -or "$($cfg.brand)" -cnotmatch '^[A-Za-z0-9._-]{0,32}\z') {
+        throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中 brand 无效：$($cfg.brand)。只能由字母、数字和 . _ - 组成（例如 Chrome）。")
+    }
+    # -Url 放在 -- 之后，Chromium 不会再把它当开关；仍拒绝空白、引号和开关前缀，避免一个值变成几个参数。
+    foreach ($u in $Url) {
+        if ("$u" -notmatch '^[^-/\s"\p{Cc}][^\s"\p{Cc}]*\z') { throw (New-FpError 'INVALID_URL' "网址无效（不能为空、含空白、引号或控制字符，或以 - / 开头）：$u") }
+    }
+
+    # ---------- 新字段（缺失时启动参数与以前逐字节相同） ----------
+    if (-not (Test-FpEngineId $cfg.engine)) {
+        throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中 engine 无效：$($cfg.engine)。只能留空（自动）或是 $($FpEngineIds -join '、') 之一。")
+    }
+    $gpu = $cfg.gpu
+    if ($null -ne $gpu -and -not ($gpu -is [string] -and $gpu -cmatch '^(real|seed)\z')) {
+        throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中 gpu 无效：$gpu。只能是 real（真实显卡）或 seed（按种子档案）。")
+    }
+    if ($gpu -ceq 'real' -and $cfg.platform -in 'macos', 'linux') {
+        throw (New-FpError 'INVALID_CONFIG' "环境「$Name」伪装 $($cfg.platform) 时 gpu 只能是 seed：真实显卡配 $($cfg.platform) 的 UA 更容易被识破。")
+    }
+    $fullVersion = $cfg.fullVersion
+    if ($null -ne $fullVersion -and -not ($fullVersion -is [string] -and $fullVersion -cmatch '^(engine|seed)\z')) {
+        throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中 fullVersion 无效：$fullVersion。只能是 engine（与内核一致）或 seed（按种子）。")
+    }
+    $localProxy = ''
+    $proxyPort = 0
+    if ($null -ne $cfg.localProxy -and -not ($cfg.localProxy -is [string] -and $cfg.localProxy -eq '')) {
+        $proxyPort = Get-FpLocalProxyPort $cfg.localProxy
+        if (-not $proxyPort) {
+            throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中 localProxy 无效：$($cfg.localProxy)。只能是 http://127.0.0.1:端口 或 socks5://127.0.0.1:端口（端口 1–65535），留空表示跟随系统代理。")
+        }
+        $localProxy = $cfg.localProxy
+    }
+    if ($null -ne $cfg.requireProxy -and $cfg.requireProxy -isnot [bool]) {
+        throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中 requireProxy 无效：$($cfg.requireProxy)。只能是 true 或 false。")
+    }
+    # 时区、语言必须是内核认识的值：不认识的值内核不报错，而是悄悄回落到本机时区 / 区域。
+    $tzError = Test-FpTimezone $cfg.timezone
+    if ($tzError) { throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的$tzError。") }
+    $engine = Resolve-FpEngine $cfg
+    if ((Get-FpEngineCheck $engine) -eq 'mismatch') {
+        throw (New-FpError 'ENGINE_MISMATCH' "内核 $($engine.Id) 的构建清单 fp-engine.json 与目录不符（id 或 chrome.dll 大小不同），已拒绝启动：目录里可能是别的内核，请重新构建。")
+    }
+    $langError = Test-FpLang $cfg.lang $engine.Dir
+    if ($langError) { throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的$langError。") }
+    $engineVersion = Get-FpEngineVersion $engine.Dir
+
+    # ---------- 组装启动参数 ----------
+    $data = Join-Path $dir 'data'
+    $warnings = New-Object 'System.Collections.Generic.List[string]'
+    $a = @(
+        "--fingerprint=$([long]$cfg.seed)"
+        "--user-data-dir=`"$data`""
+        '--no-first-run'
+        '--no-default-browser-check'
+        '--profile-directory=Default'
+        '--disable-quic'
+    )
+    # 自然模式：关闭可被检测的噪声——Canvas 读回、音频（原样穿过音频图的已知信号会被改）、
+    # ClientRects（坐标偏离 1/64 像素网格，Range 与元素量出的矩形不一致）；每环境差异改由文字渲染参数产生。
+    # 配置里写 "canvas": "noise" 可改回旧修复内核的全套噪声。
+    $spoofing = $engine.BaseSpoofing
+    if ($engine.NaturalMode -and $cfg.canvas -ne 'noise') { $spoofing = 'canvas,audio,clientrects' }
+    # gpu=real：WebGL 报真实显卡，与内核从不伪装的 WebGPU 一致；加在唯一的 --disable-spoofing 值末尾。
+    if ($gpu -ceq 'real') { $spoofing = $(if ($spoofing) { "$spoofing,gpu" } else { 'gpu' }) }
+    if ($spoofing) { $a += "--disable-spoofing=$spoofing" }
+    $identity = @()
+    $hardware = $null
+    # macos 环境一律交给内核的 Apple 机型表，不传 Windows 取值（包括以前保存的）。
+    if ($cfg.platform -eq 'macos') { $hardware = $null }
+    elseif (Test-NumberInRange $cfg.hardwareConcurrency 1 1024) { $hardware = [int]$cfg.hardwareConcurrency }
+    elseif ($engine.NaturalMode) { $hardware = Get-DerivedConcurrency ([long]$cfg.seed) }
+    if ($hardware) {
+        $a += "--fingerprint-hardware-concurrency=$hardware"
+        $identity += "CPU $hardware"
+    }
+    # noise 环境不传文字参数：像素噪声与旧修复内核相同（用系统 UI 字体或被隐藏的中文字体画的文字仍会变）。
+    $text = Get-EffectiveTextParams $cfg $engine.NaturalMode
+    if ($text) {
+        $a += "--text-contrast=$(Format-Number $text.Contrast)"
+        $a += "--text-gamma=$(Format-Number $text.Gamma)"
+        $identity += "文字 contrast $(Format-Number $text.Contrast) / gamma $(Format-Number $text.Gamma)"
+        $twin = (Get-OtherTextParams $dir)["$(Format-Number $text.Contrast)/$(Format-Number $text.Gamma)"]
+        if ($twin) {
+            $warnings.Add("环境「$Name」与「$twin」的文字渲染参数相同，两者含文字的 Canvas 输出会一样。可给其中一个换种子（命令行菜单 [E] 里输入 R），或改用不同的 textContrast / textGamma。")
+        }
+    }
+    $memory = $null
+    if (Test-NumberInRange $cfg.deviceMemory 0.25 32) { $memory = [double]$cfg.deviceMemory }
+    elseif ($engine.NaturalMode) { $memory = Get-RealDeviceMemory }
+    if ($memory) {
+        # 与请求头 Device-Memory 保持一致：内核只伪装 JS 值，请求头始终是本机真实档位。
+        $a += "--fingerprint-memory=$(Format-Number $memory)"
+        $identity += "内存 $(Format-Number $memory)GB"
+    }
+    if ($cfg.platform) { $a += "--fingerprint-platform=$($cfg.platform)" }
+    if ($cfg.brand)    { $a += "--fingerprint-brand=$($cfg.brand)" }
+    # 完整版本号与内核一致：只有 Chrome 品牌传（Edge 会把它写进 UA，不传品牌时内核忽略它）；取不到版本就不启动。
+    $brandVersion = $null
+    if ($fullVersion -ceq 'engine' -and $cfg.brand -ceq 'Chrome') {
+        if (-not $engineVersion) {
+            throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的完整版本号设为与内核一致，但读不到内核 $($engine.Id) 的版本（没有唯一的 <版本>.manifest，chrome.exe 也没有版本信息），已拒绝启动。")
+        }
+        $brandVersion = $engineVersion
+        $a += "--fingerprint-brand-version=$brandVersion"
+    }
+    if ($cfg.timezone) { $a += "--timezone=$($cfg.timezone)" }
+    $accept = ''
+    if ($cfg.lang) {
+        $primary = $cfg.lang.Split('-')[0]
+        $accept  = if ($primary -ne $cfg.lang) { "$($cfg.lang),$primary" } else { $cfg.lang }
+        $a += "--lang=$($cfg.lang)"
+        $a += "--accept-lang=$accept"
+    }
+    # 本机代理：失效即断网（连不上时 Chromium 直接报错，不会改走系统代理）；不加 bypass 列表，回环地址本来就直连。
+    if ($localProxy) { $a += "--proxy-server=$localProxy" }
+    # 公共启动路径使已有和新增环境都加载防护，不依赖环境名称。
+    $a += "--load-extension=`"$PrivacyExtension`""
+    if ($Url) { $a += '--'; $a += $Url }
+
+    if (-not $engine.CanvasRepaired) {
+        $warnings.Add($(if ($cfg.engine) { '这个环境固定使用原版内核：Canvas 伪装已禁用。' }
+                        else { '尚未安装 Canvas 修复内核：保留原版内核并禁用 Canvas 伪装。请按 README 的修复步骤安装。' }))
+    }
+    # 本机代理环境不出系统代理 / TUN 提醒：它不走系统代理
+    foreach ($warn in (Get-ConsistencyWarnings $cfg $(if ($localProxy) { $null } else { $Net }))) {
+        $warnings.Add($warn)
+    }
+    if ($cfg.brand -and $cfg.brand -cnotin 'Chrome', 'Edge') {
+        $warnings.Add("内核不识别品牌 $($cfg.brand)，效果等同不指定（Opera / Vivaldi 也是）")
+    }
+    if ($hardware -and $hardware -gt [Environment]::ProcessorCount) {
+        $warnings.Add("环境「$Name」的 CPU 线程数 $hardware 超过本机的 $([Environment]::ProcessorCount) 个，与实际并行能力不符，可能被识破。")
+    }
+    $last = Read-FpLaunchState $dir
+    if ($last -and $last.engine -cne $engine.Id) {
+        $warnings.Add("上次用 $($last.engine) 打开，这次用 $($engine.Id)：内核不同，指纹会变化")
+    }
+
+    # ---------- 给自检页的预期值（不含种子和环境名） ----------
+    $webgl = $null
+    if ($gpu -cne 'real') {
+        $gpuProfile = Get-FpGpuProfile $cfg.seed $cfg.platform
+        if ($gpuProfile) { $webgl = [ordered]@{ vendor = $gpuProfile.vendor; renderer = $gpuProfile.renderer } }
+        elseif ($cfg.platform -ne 'linux') {
+            $warnings.Add('显卡档案 data\gpu_profiles_150.json 缺失或读不了：照常启动，但体检页不比对 WebGL 档案。请重新运行 install.ps1。')
+        }
+    }
+    $expected = [ordered]@{
+        v                   = 1
+        engine              = [ordered]@{ id = $engine.Id; version = $engineVersion; naturalMode = [bool]$engine.NaturalMode }
+        platform            = [string]$cfg.platform
+        brand               = [string]$cfg.brand
+        fullVersion         = $brandVersion
+        lang                = [string]$cfg.lang
+        acceptLanguage      = [string[]]@($accept -split ',')
+        timezone            = [string]$cfg.timezone
+        hardwareConcurrency = $hardware
+        deviceMemory        = $(if ($memory) { [double]::Parse((Format-Number $memory), $Invariant) } else { $null })
+        canvas              = $(if ($cfg.canvas -eq 'noise') { 'noise' } else { 'natural' })
+        text                = $(if ($text) { [ordered]@{ contrast = [double]::Parse((Format-Number $text.Contrast), $Invariant)
+                                                         gamma = [double]::Parse((Format-Number $text.Gamma), $Invariant) } } else { $null })
+        gpu                 = $(if ($gpu -ceq 'real') { 'real' } else { 'seed' })
+        webgl               = $webgl
+        localProxy          = $localProxy
+    }
+
+    # 兜底：除两个手工加了引号的路径参数外，任何参数都不得含空白、引号或控制字符
+    # （Start-Process 按空格拆开参数，NUL 会截断整条命令行）。全部通过后才写首选项、保存配置。
+    foreach ($arg in $a) {
+        if ($arg -cmatch '^--(user-data-dir|load-extension)="[^"\p{Cc}]+"\z') { continue }
+        if ($arg -match '[\s"\p{Cc}]') { throw (New-FpError 'INVALID_CONFIG' "启动参数含空白、引号或控制字符，已拒绝启动：$arg") }
+    }
+    return [pscustomobject]@{
+        Config = $cfg; Dir = $dir; Data = $data; Engine = $engine; Args = [string[]]$a; Expected = $expected; IsNew = $isNew
+        Save = [bool]($isNew -or $Seed -or $Timezone -or $Lang -or $Platform -or $Brand)
+        Identity = [string[]]$identity; Warnings = [string[]]$warnings.ToArray()
+        LocalProxy = $localProxy; ProxyPort = $proxyPort; RequireProxy = ($cfg.requireProxy -eq $true)
+    }
+}
+
+# ---------- 检查运行状态和网络后启动（命令行与图形界面共用） ----------
+function Start-FingerprintProfile {
+    # 返回 { IsNew, Seed, Identity, Engine, LocalProxy }。提醒用 Write-Warning 输出，图形界面用 -WarningVariable 收集；
+    # 任何检查不通过都抛出带类别的异常，此时不启动、不写首选项、不改配置。
+    [CmdletBinding()]
+    param(
+        [string]$Name,
+        [string]$Timezone,
+        [string]$Lang,
+        [string]$Platform,
+        [string]$Brand,
+        [long]$Seed = 0,
+        [string[]]$Url,
+        $Net
+    )
+    $plan = Get-FpLaunchPlan -Name $Name -Timezone $Timezone -Lang $Lang -Platform $Platform -Brand $Brand -Seed $Seed -Url $Url -Net $Net
+    $cfg = $plan.Config
+    $procs = @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'")
+    $running = $procs | Where-Object { $_.CommandLine -match [regex]::Escape($plan.Data) }
+    if ($running) { throw (New-FpError 'RUNNING' "请先关闭环境「$Name」的浏览器窗口，再重新启动以应用隐私设置。") }
+    if ($plan.ProxyPort) {
+        # 失效即断网：端口没有在监听就不启动
+        if (-not (Test-FpLocalPort $plan.ProxyPort)) {
+            throw (New-FpError 'PROXY_DOWN' "本机代理端口 $($plan.ProxyPort) 没有在监听：失效即断网，不会改走系统代理")
+        }
+    }
+    elseif ($plan.RequireProxy) {
+        # 系统代理，或接管了外网路由且 IPv6 不绕过的 TUN，才算有代理（只有 PAC 不算）
+        $n = if ($null -ne $Net) { $Net } else { Get-NetworkProxySummary }
+        $why = Get-FpRequireProxyBlock $n
+        if ($why) { throw (New-FpError 'NO_PROXY' $why) }
+    }
+    $warnings = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($w in $plan.Warnings) { $warnings.Add($w) }
+    if ($plan.ProxyPort) {
+        foreach ($other in (Get-FpSharedExitProfiles $procs $plan.LocalProxy $plan.Dir)) { $warnings.Add("与正在运行的「$other」共用出口") }
+    }
+    foreach ($w in $warnings) { Write-Warning $w }
+    if ($plan.Engine.NaturalMode) {
+        $primaryLang = $cfg.lang.Split('-')[0].ToLowerInvariant()
+        if ((Get-VoiceLanguages) -notcontains $primaryLang) {
+            Write-Host ("  提示：Windows 里没有 {0} 语音，网页看到的语音列表为空（不再暴露其他语言的语音）。如需更像真实系统，可在 设置 > 时间和语言 > 语音 中添加 {0} 语音。" -f $cfg.lang) -ForegroundColor DarkGray
+        }
+    }
+    if ($plan.IsNew) { [void][IO.Directory]::CreateDirectory($plan.Dir) }
+    Protect-Profile $plan.Data
+    if ($plan.Save) {
+        Save-Config $plan.Dir $cfg
+    }
+    Start-Process -FilePath $plan.Engine.Chrome -ArgumentList $plan.Args -WorkingDirectory (Split-Path $plan.Engine.Chrome)
+    try { Write-FpLaunchState $plan.Dir $plan.Engine $plan.Expected.engine.version }
+    catch { Write-Warning "已启动，但没能写入 state.json：$($_.Exception.Message)" }
+    return [pscustomobject]@{ IsNew = $plan.IsNew; Seed = $cfg.seed; Identity = $plan.Identity; Engine = $plan.Engine.Id; LocalProxy = $plan.LocalProxy }
+}
+
+if ($Ui) {
+    # 图形界面：在这个脚本的作用域里运行本机服务，直接用上面的函数和规则
+    . (Join-Path $Root 'fp-ui.ps1')
+    return
+}
+
 $NetSummary = Get-NetworkProxySummary
 
 # ---------- 交互菜单（没有传 -Name 时） ----------
 if ($Interactive) {
-    $list = @(Get-ChildItem $ProfilesDir -Directory |
-        Where-Object { Test-Path (Join-Path $_.FullName 'fingerprint.json') } |
+    $list = @(Get-ChildItem -LiteralPath $ProfilesDir -Directory |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'fingerprint.json') } |
         Sort-Object Name)
     $chromeProcs = @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'")
 
@@ -208,7 +1038,7 @@ if ($Interactive) {
 
     $choice = ([string](Read-Host '输入编号启动，N 新建，E 修改，直接回车退出')).Trim()
     if (-not $choice) { return }
-    if ($choice -match '^[oO]$') { Invoke-Item $ProfilesDir; return }
+    if ($choice -match '^[oO]$') { Invoke-Item -LiteralPath $ProfilesDir; return }
 
     if ($choice -match '^\d+$' -and [int]$choice -ge 1 -and [int]$choice -le $list.Count) {
         $Name = $list[[int]$choice - 1].Name
@@ -236,14 +1066,19 @@ if ($Interactive) {
         $changed = $false
         if ($newTz -and $newTz -ne $editCfg.timezone) {
             if ($newTz -notmatch '^[A-Za-z0-9_+/-]+$') { throw "时区格式无效：$newTz" }
+            $tzError = Test-FpTimezone $newTz
+            if ($tzError) { throw $tzError }
             $editCfg.timezone = $newTz
             $changed = $true
         }
         if ($newLang -and $newLang -ne $editCfg.lang) {
             if ($newLang -notmatch '^[A-Za-z0-9-]+$') { throw "语言格式无效：$newLang" }
+            $langError = Test-FpLang $newLang (Resolve-FpEngine $editCfg).Dir
+            if ($langError) { throw $langError }
             $editCfg.lang = $newLang
             $changed = $true
         }
+        $seedBefore = $editCfg.seed
         if ($newSeed -match '^[rR]$') {
             $editCfg.seed = Get-Random -Minimum 1 -Maximum 2147483647
             $changed = $true
@@ -251,6 +1086,7 @@ if ($Interactive) {
             $editCfg.seed = [long]$newSeed
             $changed = $true
         }
+        if ("$($editCfg.seed)" -ne "$seedBefore") { Reset-IdentityFields $editCfg $editDir }
         if ($changed) {
             Save-Config $editDir $editCfg
             Write-Host "已更新环境「$editName」：时区 $($editCfg.timezone)，语言 $($editCfg.lang)，种子 $($editCfg.seed)" -ForegroundColor Green
@@ -279,78 +1115,8 @@ if ($Interactive) {
         return
     }
 }
-
-if (-not (Test-ProfileName $Name)) { throw "环境名称不合法：$Name" }
-# ---------- 读取 / 创建环境配置 ----------
-$dir   = Join-Path $ProfilesDir $Name
-$cfg   = Read-Config $dir
-$isNew = -not $cfg
-if ($isNew) {
-    New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    $cfg = [pscustomobject]@{
-        seed     = $(if ($Seed) { $Seed } else { Get-Random -Minimum 1 -Maximum 2147483647 })
-        platform = 'windows'
-        brand    = 'Chrome'
-        timezone = 'America/New_York'
-        lang     = 'en-US'
-        created  = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    }
-}
-elseif ($Seed) {
-    $cfg.seed = $Seed
-}
-
-# 旧 proxy 字段不应用、不自动迁移；已有配置文件保持原样。
-# 传进来的值会覆盖并保存；隐私相关字段在保存前验证。
-$overrides = @{ timezone = $Timezone; lang = $Lang; platform = $Platform; brand = $Brand }
-foreach ($k in $overrides.Keys) {
-    $v = $overrides[$k]
-    if ($v) { $cfg.$k = $(if ($v -eq 'none') { '' } else { $v }) }
-}
-if (-not $cfg.timezone -or $cfg.timezone -notmatch '^[A-Za-z0-9_+/-]+$' -or
-    -not $cfg.lang -or $cfg.lang -notmatch '^[A-Za-z0-9-]+$') {
-    throw '必须指定固定的 -Timezone 和 -Lang，不能使用 none 或跟随本机。'
-}
-
-# ---------- 组装启动参数 ----------
-$data = Join-Path $dir 'data'
-$running = Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | Where-Object {
-    $_.CommandLine -match [regex]::Escape($data)
-}
-if ($running) { throw "请先关闭环境「$Name」的浏览器窗口，再重新启动以应用隐私设置。" }
-Protect-Profile $data
-if ($isNew -or $Seed -or $Timezone -or $Lang -or $Platform -or $Brand) {
-    Save-Config $dir $cfg
-}
-$a = @(
-    "--fingerprint=$($cfg.seed)"
-    "--user-data-dir=`"$data`""
-    '--no-first-run'
-    '--no-default-browser-check'
-    '--profile-directory=Default'
-    '--disable-quic'
-)
-if ($DisableSpoofing) { $a += "--disable-spoofing=$DisableSpoofing" }
-if ($cfg.platform) { $a += "--fingerprint-platform=$($cfg.platform)" }
-if ($cfg.brand)    { $a += "--fingerprint-brand=$($cfg.brand)" }
-if ($cfg.timezone) { $a += "--timezone=$($cfg.timezone)" }
-if ($cfg.lang) {
-    $primary = $cfg.lang.Split('-')[0]
-    $accept  = if ($primary -ne $cfg.lang) { "$($cfg.lang),$primary" } else { $cfg.lang }
-    $a += "--lang=$($cfg.lang)"
-    $a += "--accept-lang=$accept"
-}
-# 公共启动路径使已有和新增环境都加载防护，不依赖环境名称。
-$a += "--load-extension=`"$PrivacyExtension`""
-if ($Url) { $a += $Url }
-
-if ($DisableSpoofing) {
-    Write-Warning '尚未安装 Canvas 修复内核：保留原版内核并禁用 Canvas 伪装。请按 README 的修复步骤安装。'
-}
-foreach ($warn in (Get-ConsistencyWarnings $cfg $NetSummary)) {
-    Write-Warning $warn
-}
-Start-Process -FilePath $Chrome -ArgumentList $a -WorkingDirectory (Split-Path $Chrome)
-
-$state = if ($isNew) { '新建并启动' } else { '启动' }
-Write-Host "$state 环境「$Name」：种子 $($cfg.seed)，网络跟随系统代理 / TUN"
+$launched = Start-FingerprintProfile -Name $Name -Timezone $Timezone -Lang $Lang -Platform $Platform -Brand $Brand -Seed $Seed -Url $Url -Net $NetSummary
+$state = if ($launched.IsNew) { '新建并启动' } else { '启动' }
+$tail = if ($launched.Identity) { '，' + ($launched.Identity -join '，') } else { '' }
+$route = if ($launched.LocalProxy) { "网络走本机代理 $($launched.LocalProxy)（失效即断网）" } else { '网络跟随系统代理 / TUN' }
+Write-Host "$state 环境「$Name」：种子 $($launched.Seed)$tail，$route"

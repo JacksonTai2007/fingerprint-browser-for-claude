@@ -1,0 +1,473 @@
+/*
+ * 隐私防护、网络检查、内核、设置四个页面，按 Windows 设置页的样式：标题、信息栏、分组的设置卡片
+ * （图标 + 标题 + 说明 + 右侧状态或控件）。状态用 .status（彩色圆点图标 + 文字）。
+ * 环境相关的统计都按每个环境实际用的内核和字段算（FP.effective），内核目录来自 FP.loadEngines()（存在 FP.state.engines）。
+ */
+(function () {
+  'use strict';
+  const FP = window.FP;
+  const { api, icon, esc } = FP;
+
+  const local = { checking: false, enginesError: '', overviewLoading: false, ports: new Map(), pinning: false };
+  const proto = (what) => FP.app.notify(`${what}：界面原型，尚未接入启动器`, { type: 'info' });
+  const rerender = (page) => { if (FP.state.page === page) FP.app.renderPage(); };
+
+  // ---------- 标记（参数里的 HTML 都已转义） ----------
+  const row = (ic, title, desc = '', side = '') => `<div class="scard">${ic ? icon(ic, 'scard__icon') : ''}<div class="scard__body"><div class="scard__title">${title}</div>${
+    desc ? `<div class="scard__desc">${desc}</div>` : ''}</div>${side ? `<div class="scard__side">${side}</div>` : ''}</div>`;
+  /** tone：ok | warn | muted */
+  const status = (tone, text) => `<span class="status status--${tone}">${tone === 'muted' ? '<span class="dot"></span>' : FP.sevIcon(tone)}${esc(text)}</span>`;
+  const group = (title, rows, { id = '', sub = '' } = {}) => `<section class="sgroup"${id ? ` id="${id}"` : ''}>
+      <h2 class="sgroup__title">${esc(title)}${sub ? `<small>${esc(sub)}</small>` : ''}</h2><div class="sgroup__cards">${rows.filter(Boolean).join('')}</div></section>`;
+  /** tone：info | warn | ok */
+  const alert = (tone, html) => `<div class="infobar infobar--${tone}">${FP.sevIcon(tone)}<div class="infobar__text">${html}</div></div>`;
+  const head = (title, desc, actions = '') => `<div class="page-head"><div class="page-head__text"><h1 class="page-title">${esc(title)}</h1>
+    <p class="page-desc">${esc(desc)}</p></div>${actions ? `<div class="page-head__actions">${actions}</div>` : ''}</div>`;
+  const page = (html) => `<div class="page"><div class="page-inner">${html}</div></div>`;
+  const skeleton = (title) => page(`${head(title, '正在读取…')}<div class="scard" aria-busy="true"><div class="scard__body">
+      <span class="skeleton" style="width:40%"></span><br><span class="skeleton" style="width:70%;margin-top:10px"></span></div></div>`);
+  /** 概览（内核、网络）还没读到时的骨架；读取失败时改为错误提示和「重试」，不能一直停在“正在读取…” */
+  function loading(title) {
+    const err = FP.state.overviewError;
+    if (!err) return skeleton(title);
+    const busy = local.overviewLoading;
+    return page(`${head(title, '没有读到内核与网络状态。', `<button class="btn${busy ? ' is-busy' : ''}" data-action="reload-overview"${busy ? ' disabled' : ''}>${
+      busy ? '<span class="ring" aria-hidden="true"></span>读取中' : icon('refresh') + '重试'}</button>`)}
+      ${alert('warn', `<b>读取失败</b>${esc(err)}`)}`);
+  }
+  const toggle = (attr, checked, label) => `<label class="toggle"><input type="checkbox" ${attr}${checked ? ' checked' : ''} aria-label="${esc(label)}">
+    <span class="toggle__text" aria-hidden="true"></span><span class="toggle__track" aria-hidden="true"></span></label>`;
+  /** 环境名列表：少量直接列出，多了只列前几个 */
+  const names = (list, max = 6) => list.slice(0, max).map((n) => `「${esc(n)}」`).join('、') + (list.length > max ? ` 等 ${list.length} 个` : '');
+  const isNoise = (p) => typeof p.canvas === 'string' && p.canvas.toLowerCase() === 'noise';
+
+  // 内核能力：隐私内核全部；Canvas + CJK 修复内核只有 CJK 字体过滤（连 Windows 自带中文字体一起藏）；Canvas 修复内核和原版都没有
+  const ENGINE_LEVEL = { 'chromium-privacy-150': 3, 'chromium-canvas-font-fixed-150': 2, 'chromium-canvas-fixed-150': 1, chromium: 0 };
+  const engineLevel = (e) => (e ? ENGINE_LEVEL[e.id] ?? (e.naturalMode ? 3 : 0) : 0);
+  const engineName = (e) => (e ? `${esc(e.label)}${e.version ? ` ${esc(e.version)}` : ''}` : '未找到内核');
+  /** 每个环境的生效值（读不了的配置跳过）：[[profile, effective]] */
+  function effList(state) {
+    const out = [];
+    for (const p of state.profiles) {
+      if (p.configError) continue;
+      try { out.push([p, FP.effective(p, state.overview, state.engines)]); } catch { /* 异常配置在列表里另有提醒 */ }
+    }
+    return out;
+  }
+
+  // ---------- 隐私防护 ----------
+  function protection(state) {
+    const o = state.overview;
+    if (!o) return loading('隐私防护');
+    const level = engineLevel(o.engine);
+    const privacy = level >= 3;
+    const bucket = o.machine?.memoryBucket;
+    const ready = !state.loading;
+    const eff = ready ? effList(state) : [];
+    const pick = (fn) => eff.filter(([p, e]) => fn(p, e)).map(([p]) => p.name);
+    // 噪声模式按 canvas 字段算；固定在没有自然模式的内核上的另算（它们的 Canvas、音频、ClientRects 照样加噪）
+    const noise = pick((p) => isNoise(p));
+    const weak = pick((p, e) => !isNoise(p) && !!e.engine?.pinned && !e.engine.naturalMode);
+    const customMem = pick((p, e) => p.deviceMemory != null && e.memory != null && e.memory !== bucket);
+    // WebGL 显卡按 gpu 字段统计：真实显卡 / 按种子档案；按种子的再看和本机显卡是不是同一厂商
+    const gpuReal = pick((p, e) => e.gpu === 'real');
+    const gpuSeed = pick((p, e) => e.gpu === 'seed');
+    const gpuDiffer = pick((p, e) => e.gpu === 'seed' && !!e.webgl && FP.gpuMatch(e.webgl, o) === 'differ');
+    const cjk = pick((p) => /^(zh|ja|ko)(-|$)/i.test(typeof p.lang === 'string' ? p.lang : ''));
+    const badBrand = pick((p) => typeof p.brand === 'string' && p.brand !== '' && !FP.rules.BRANDS.includes(p.brand));
+    const missed = new Set([...noise, ...weak, ...customMem, ...gpuSeed]).size;
+    const needs = (lvl, ok = '已启用') => (level >= lvl ? status('ok', ok) : status('muted', '需要隐私内核'));
+
+    // 少量环境直接列名字，多了只给数量
+    const who = (list, what) => (list.length <= 3 ? `${names(list)}${what}` : `${list.length} 个环境${what}`);
+    const current = `当前内核：${engineName(o.engine)}`;
+    let banner;
+    if (!o.engine) banner = alert('warn', '<b>没有找到可用的内核</b>启动器会拒绝打开环境，标着“需要隐私内核”的项目也都没有生效。请到「内核」页查看。');
+    else if (!privacy) banner = alert('warn', `<b>部分防护需要隐私内核</b>当前内核是 ${engineName(o.engine)}，标着“需要隐私内核”的项目现在没有生效。`);
+    else if (!ready) banner = alert('info', current);
+    else if (missed) {
+      const parts = [noise.length && who(noise, '用噪声模式'), weak.length && who(weak, '固定在非隐私内核'),
+        customMem.length && who(customMem, '自定义了内存'), gpuSeed.length && who(gpuSeed, '的 WebGL 按种子档案')].filter(Boolean);
+      banner = alert('warn', `<b>${missed} 个环境没有用上全部防护</b>${parts.join('；')}。${current}`);
+    } else banner = alert('ok', `<b>全部防护已启用</b>${current}`);
+
+    const cjkDesc = '语言包与第三方简繁中文字体对网页不可见，覆盖 Canvas、Worker、DOM 宽度和 @font-face local()；页面中文照常显示。'
+      + (level === 2 ? '当前内核连 Windows 自带的微软雅黑、宋体也一起隐藏，真实的 Windows 不会这样。' : '');
+    const noisy = noise.length + weak.length;
+    const noisyText = () => [noise.length && `${noise.length} 个噪声模式`, weak.length && `${weak.length} 个固定在非隐私内核`].filter(Boolean).join(' · ');
+    let gpuSide;
+    if (!ready) gpuSide = status('muted', '正在读取…');
+    else if (gpuDiffer.length) gpuSide = status('warn', `${gpuDiffer.length} 个与本机显卡厂商不同`);
+    else if (gpuSeed.length) gpuSide = status('muted', `${gpuReal.length} 个真实 · ${gpuSeed.length} 个按种子`);
+    else gpuSide = status('ok', eff.length ? '全部用真实显卡' : '新建默认真实显卡');
+    return page(`
+      ${head('隐私防护', '所有环境共用这些防护，由内核补丁、启动参数和隐私扩展共同完成。', `<button class="btn" data-action="nav" data-page="engine">${icon('chip')}查看内核</button>`)}
+      ${banner}
+      ${group('字体与语音', [
+        row('font', '中文字体隐藏', cjkDesc, needs(2)),
+        row('font', 'Windows 自带字体不随机隐藏', '内核会按种子随机藏约 2% 的字体；每台 Windows 都有的字体不再被藏，Office 和自装字体照旧随机。', needs(3)),
+        row('monitor', '系统界面字体', 'CSS 的 menu、caption、status-bar 和 system-ui 报 Segoe UI，不再暴露 Microsoft YaHei UI。', needs(3)),
+        row('speaker', '语音按语言过滤', '网页只能看到与环境语言相同的系统语音；没有对应语音时列表为空。', needs(3)),
+      ])}
+      ${group('渲染与硬件', [
+        row('palette', 'Canvas 自然模式', '读回像素不加噪，像素陷阱找不到修改；每个环境用固定的文字渲染参数产生真实差异。',
+          noisy ? status('warn', noisyText()) : needs(3)),
+        row('speaker', '音频与 ClientRects 不加噪', '已知采样原样穿过音频图，文字矩形与未改动的 Chromium 逐值相同。',
+          noisy ? status('warn', `${noisy} 个环境仍加噪`) : needs(3)),
+        row('monitor', 'WebGL 显卡', '真实显卡：WebGL 渲染器和 WebGPU 适配器都报本机显卡，两者一致，新建环境默认用它。按种子档案：WebGL 报 13 款常见 Windows 显卡之一'
+          + '（macOS 环境为 6 款 Apple 芯片，Linux 不伪装），WebGPU 仍报本机显卡，厂商不同时网页一比就能识破。', gpuSide),
+        row('chip', '设备内存一致', `navigator.deviceMemory 与 Device-Memory 请求头都是本机档位（${esc(FP.num(bucket))} GB）；自定义内存的环境只改 JS 里的值，两者会不一致。`,
+          customMem.length ? status('warn', `${customMem.length} 个环境自定义了内存`) : needs(3)),
+        row('chip', 'CPU 线程取常见值', `没保存线程数的环境，内核按种子给出的少见值（如 10、14、18）就近改为常见值；macOS 环境交给内核的 Apple 机型表。本机 ${esc(FP.num(o.machine?.cpuThreads))} 线程。`, needs(3)),
+      ])}
+      ${group('网络与权限', [
+        row('mic', 'WebRTC', '禁止不经代理的 UDP，WebRTC 不会绕过代理直连；部分通话功能可能不可用。', status('ok', '已限制')),
+        row('world', '精确定位', '网页的定位请求默认拒绝，并清除以前的授权；网站仍可以用 IP 推测大致位置。', status('ok', '已拒绝')),
+        row('font', '本地字体枚举', '网页不能用 Local Font Access 列出本机安装的字体，以前的授权一并清除。', status('ok', '已拒绝')),
+        row('lock', '本机与局域网访问', '公网页面访问 127.0.0.1 和局域网地址（例如代理客户端的控制端口）默认拒绝，以前的授权一并清除。', status('ok', '已拒绝')),
+        row('network', '网络预测与 QUIC', '关闭网络预测和 QUIC，浏览器改用其他受支持的传输。', status('ok', '已关闭')),
+        row('shield', '隐私扩展', '只拦截 claude.ai 发起的几类采集请求（事件上报、RUM、s-cdn 脚本），所有环境统一加载；不读 Cookie，没有内容脚本。', status('ok', '已加载')),
+        row('terminal', '启动参数校验', '配置里的值先校验再拼进启动参数；被改坏的配置会拒绝启动，不会注入额外开关。', status('ok', '已启用')),
+      ])}
+      ${group('仍未覆盖', [
+        row('monitor', 'WebGPU 与图形输出', 'WebGPU 适配器总是本机显卡，内核不伪装；WebGL 和不含文字的 Canvas 图像由本机显卡渲染，各环境相同（按种子档案只改 WebGL 报的名称和参数）。', status('muted', '未覆盖')),
+        level >= 2 ? row('font', '中日韩语言包字体', '内核隐藏语言包字体（黑体、等线、楷体、仿宋等）时不看环境语言：中文、日文、韩文环境也看不到它们，系统界面字体报 Segoe UI；'
+          + '真实的中文 Windows 能看到这些字体，界面字体是 Microsoft YaHei UI。根因在内核，启动参数补不上。',
+          status('muted', cjk.length ? `${cjk.length} 个中日韩语言环境` : '未覆盖')) : '',
+        row('world', '浏览器品牌', '内核只认 Chrome 和 Edge：Opera、Vivaldi 等效果等同不指定，其他名字还会让 UA 末尾多出一段。Edge 品牌复现不了真实 Edge 的 PlayReady 和在线语音；'
+          + 'Chrome 品牌也没有真实 Chrome 自带的 Google 在线语音。', badBrand.length ? status('warn', `${badBrand.length} 个环境的品牌内核不识别`) : status('muted', '未覆盖')),
+        privacy ? row('speaker', '音频与 ClientRects', '自然模式下是本机真实值，各环境相同。', status('muted', '未覆盖')) : '',
+        row('monitor', '屏幕与输入设备', '屏幕分辨率、DPR、可用区域和触点数（maxTouchPoints）与本机一致。', status('muted', '未覆盖')),
+        row('chip', '电池、存储与媒体设备', '电池状态、存储配额和摄像头 / 麦克风数量都是本机真实值。', status('muted', '未覆盖')),
+      ], { sub: '所有环境共享本机真实值，可用来关联同一台电脑上的环境' })}`);
+  }
+
+  // ---------- 网络检查 ----------
+  /** 按环境的出口：本机代理按端口归并（重复端口标黄），其余按「跟随系统」「没有代理不打开」归并 */
+  function exits(state, direct) {
+    const ports = new Map(); // 端口 → { urls: Set, names: [], running: [] }
+    const system = [], require = [], broken = [];
+    for (const p of state.profiles) {
+      if (p.configError) continue;
+      const raw = typeof p.localProxy === 'string' ? p.localProxy : '';
+      const proxy = FP.rules.parseLocalProxy(raw);
+      if (proxy) {
+        if (!ports.has(proxy.port)) ports.set(proxy.port, { urls: new Set(), names: [], running: [] });
+        const e = ports.get(proxy.port);
+        e.urls.add(raw);
+        e.names.push(p.name);
+        if (p.running) e.running.push(p.name);
+      } else if (raw) broken.push(p.name);
+      else if (p.requireProxy === true) require.push(p.name);
+      else system.push(p.name);
+    }
+    const rows = [...ports].sort((a, b) => a[0] - b[0]).map(([port, e]) => {
+      const shared = e.names.length > 1;
+      const chk = local.ports.get(port);
+      let result = '';
+      if (chk?.busy) result = '<span class="status status--muted"><span class="ring" aria-hidden="true"></span>检测中</span>';
+      else if (chk?.error) result = status('warn', chk.error);
+      else if (chk?.result) {
+        const r = chk.result;
+        result = r.listening ? status('ok', r.owner?.name ? `在监听 · ${r.owner.name}` : '在监听') : status('warn', '没有在监听');
+      }
+      const title = `本机代理端口 ${port}${shared ? ` <span class="tag tag--warn">${e.names.length} 个环境共用出口</span>` : ''}`;
+      const desc = `<span class="mono">${[...e.urls].map(esc).join('、')}</span> · ${e.names.map((n) => `「${esc(n)}」${e.running.includes(n) ? '<span class="weak">（运行中）</span>' : ''}`).join('、')}`
+        + (shared ? '<br>这些环境的出口相同，网站看到的是同一个 IP；要分开时，在代理软件里给它们各开一个入站端口。' : '');
+      const btn = `<button class="btn" data-action="check-port" data-port="${port}" data-url="${esc([...e.urls][0])}"${chk?.busy ? ' disabled' : ''}>检测端口</button>`;
+      return row('vpn', title, desc, `${result}${btn}`);
+    });
+    if (system.length) {
+      rows.push(row('world', '跟随系统代理 / TUN', names(system, 8),
+        direct ? status('warn', `${system.length} 个环境可能直连`) : status('muted', `${system.length} 个环境`)));
+    }
+    if (require.length) {
+      // 与启动器同一条规则：系统代理，或接管外网路由且 IPv6 不绕过的 TUN 才算；只有 PAC 不算
+      const block = FP.requireProxyBlock(state.overview?.network);
+      rows.push(row('lock', '跟随系统，没有检测到代理就不打开', `${names(require, 8)}${block ? `<br>${esc(block)}。` : ''}`,
+        block ? status('warn', `${require.length} 个现在会拒绝打开`) : status('ok', `${require.length} 个环境`)));
+    }
+    if (broken.length) rows.push(row('warning', '本机代理地址无效', `${names(broken, 8)}：启动器会拒绝打开，请在编辑页重新填写端口。`, status('warn', `${broken.length} 个环境`)));
+    if (!rows.length) rows.push(row('profiles', state.loading ? '正在读取环境…' : '还没有环境', ''));
+    return rows;
+  }
+
+  function network(state) {
+    const o = state.overview;
+    if (!o) return loading('网络检查');
+    const n = o.network || {};
+    const sp = n.systemProxy || {}, tun = n.tun || {}, v6 = n.ipv6 || {};
+    const warnings = FP.networkWarnings(n);
+    const warn = (id) => warnings.find((w) => w.id === id);
+    const direct = !!warn('direct');
+    const btn = `<button class="btn${local.checking ? ' is-busy' : ''}" data-action="recheck-network" ${local.checking ? 'disabled' : ''}>${
+      local.checking ? '<span class="ring" aria-hidden="true"></span>检测中' : icon('refresh') + '重新检测'}</button>`;
+    const checked = `上次检测：${esc(FP.relTime(n.checkedAt))}。每次打开环境时，启动器也会重新检测。`;
+    const via = [sp.enabled && `系统代理 ${esc(sp.server)}`, sp.pac && 'PAC 自动代理', tun.detected && `TUN ${esc(tun.adapter)}`].filter(Boolean);
+    const banner = warnings.length
+      ? alert('warn', `<b>有 ${warnings.length} 项需注意</b>${warnings.map((w) => esc(w.title)).join('、')}。${checked}`)
+      : alert('info', `<b>网络跟随系统代理 / TUN</b>${via.join('、')}，没有需注意的项。${checked}`);
+
+    let v6Row;
+    if (!tun.detected) v6Row = row('network', 'IPv6', '只在检测到 TUN 时检查：看 IPv6 默认路由是否经过 TUN。', status('muted', '未检查'));
+    else if (warn('ipv6')) v6Row = row('network', 'IPv6 可能绕过 TUN', esc(warn('ipv6').text), status('warn', '需注意'));
+    else if (v6.bypassesTun) {
+      v6Row = row('network', 'IPv6', `IPv6 默认路由走 ${esc(v6.adapter)}，没有经过 TUN；当前开着系统代理，浏览器的 HTTP(S) 走代理，不受影响。关闭系统代理、只靠 TUN 时需要处理。`, status('muted', '不受影响'));
+    } else v6Row = row('network', 'IPv6', 'IPv6 默认路由经过 TUN，或本机没有可用的公网 IPv6。', status('ok', '未绕过'));
+    const socks = warn('socks');
+    const value = (text) => `<span class="path">${esc(text)}</span>`;
+
+    return page(`
+      ${head('网络检查', '只读查看系统代理、PAC、TUN 与 IPv6 路由，不修改任何系统设置。', btn)}
+      ${banner}
+      ${group('出口', [
+        row('world', '系统代理', '没有设本机代理端口的环境，流量交给 Windows 系统代理。',
+          sp.enabled ? `${value(sp.server)}${status('ok', '已开启')}` : status(direct ? 'warn' : 'muted', '未开启')),
+        row('code', 'PAC 自动代理', 'Windows 的自动配置脚本；设置后浏览器按脚本选择代理。',
+          sp.pac ? `${value(sp.pac)}${status('ok', '已设置')}` : status('muted', '未设置')),
+        row('vpn', 'TUN 网卡', '按名称识别常见的 TUN / VPN 虚拟网卡（Clash、sing-box、WireGuard 等），再看访问外网的路由是否经过它：'
+          + 'Tailscale、ZeroTier 这类组网 VPN 常驻，却只接管组网流量。',
+          tun.detected ? `${value(tun.adapter)}${tun.routed === false ? status('warn', '外网路由不经过它') : status('ok', '已检测到')}` : status(direct ? 'warn' : 'muted', '未检测到')),
+        v6Row,
+        row('world', 'DNS', 'DNS 出口由系统和 TUN 决定，本工具不改动。', status('muted', '跟随系统')),
+      ])}
+      ${group('按环境的出口', exits(state, direct), { id: 'net-exits', sub: '设了本机代理端口的环境不跟随系统代理；端口没在监听时拒绝打开（失效即断网）' })}
+      ${group('浏览器侧限制', [
+        row('key', 'SOCKS 代理', socks ? esc(socks.text) : '系统代理里没有 socks= 条目。', socks ? status('warn', '存在') : status('ok', '未使用')),
+        row('mic', 'WebRTC', '禁止不经代理的 UDP。', status('ok', '已限制')),
+        row('lock', '本地网络访问', '公网页面访问 127.0.0.1 和局域网地址默认拒绝。', status('ok', '已拒绝')),
+      ])}
+      <div class="sgroup">${alert('info', '跟随系统代理不等于自动阻止直连：代理关闭、TUN 规则里的 DIRECT 或 IPv6 绕过都可能产生直连。要失效即断网，请给环境设本机代理端口。公网出口请以代理软件的配置和实际测量为准。')}</div>`);
+  }
+
+  // ---------- 内核 ----------
+  const CHECK_TEXT = {
+    ok: '已验证',
+    unverified: '<span class="fwarn" title="没有构建清单 fp-engine.json（旧构建）：照常使用，但确认不了目录里是不是这个内核">未验证（旧构建，没有构建清单）</span>',
+    mismatch: '<span class="fwarn">构建清单与目录不符，拒绝启动</span>',
+  };
+  function engine(state) {
+    // 内核目录来自 listEngines，不依赖概览
+    const list = state.engines?.engines;
+    const openBtn = `<button class="btn" data-action="page-open-folder" data-dir="install">${icon('folder')}打开安装目录</button>`;
+    if (!list) {
+      if (!local.enginesError) return skeleton('内核');
+      return page(`${head('内核', '没有读到内核目录。', `<button class="btn" data-action="page-reload-engines">${icon('refresh')}重试</button>`)}
+        ${alert('warn', `<b>读取失败</b>${esc(local.enginesError)}`)}`);
+    }
+    const cur = list.findIndex((e) => e.exists);
+    const rows = list.map((e, i) => {
+      const after = cur >= 0 && i > cur;
+      const feats = (e.features || []).map(esc).join(' · ');
+      let desc = `<span class="mono">${esc(e.id)}\\chrome.exe</span>${feats ? ' · ' + feats : ''}`;
+      if (after) desc += e.id === 'chromium' ? '。原内核保持不动，可用于对照。' : '。自动选择时排在当前内核之后，只有固定到它的环境会用它。';
+      const pinned = Number(e.pinned) || 0;
+      // 原版内核不是 repair_canvas.py 构建的，本来就没有构建清单：不算“未验证”
+      const checkText = e.id === 'chromium' && e.check === 'unverified' ? '原版内核（不需要构建清单）' : CHECK_TEXT[e.check] || '';
+      const meta = [e.version && `版本 ${esc(e.version)}`, e.exists && checkText,
+        pinned && (e.exists ? `${pinned} 个环境固定到这里` : `<span class="fwarn">${pinned} 个环境固定到这里，打开时会拒绝</span>`)].filter(Boolean);
+      if (meta.length) desc += `<div class="scard__meta">${meta.join('<span class="sep">·</span>')}</div>`;
+      let side;
+      if (e.exists && e.check === 'mismatch') side = status('warn', '不能使用');
+      else if (i === cur) side = status('ok', '正在使用');
+      else if (e.exists) side = status('muted', '已就绪');
+      else if (e.id === 'chromium') side = status('muted', '未安装');
+      else if (after) side = status('muted', '未构建');
+      else side = `${status('muted', '未构建')}<button class="btn" data-action="build-engine">${icon('repair')}构建</button>`;
+      return row('chip', `${i + 1}. ${esc(e.label)}`, desc, side);
+    });
+    const ready = !state.loading;
+    const unpinned = ready ? state.profiles.filter((p) => !p.configError && !(typeof p.engine === 'string' && p.engine)) : [];
+    const curEngine = cur >= 0 ? list[cur] : null;
+    const pinDesc = !ready ? '正在读取环境…' : !curEngine ? '没有可用的内核，不能固定。'
+      : unpinned.length ? `${unpinned.length} 个环境没有固定内核，跟随自动选择（当前 ${engineName(curEngine)}）。固定后，安装或删除别的内核不会改变它们用的内核；固定的内核不在时拒绝打开，不会换用别的内核。`
+        : '所有环境都已固定内核。';
+    const canPin = ready && !!curEngine && curEngine.check !== 'mismatch' && unpinned.length > 0 && !local.pinning;
+    const pinBtn = `<button class="btn" data-action="pin-all" title="把未固定的环境固定到当前内核" aria-label="把未固定的环境固定到当前内核"${canPin ? '' : ' disabled'}>${
+      local.pinning ? '<span class="ring" aria-hidden="true"></span>' : icon('pin')}全部固定…</button>`;
+    return page(`
+      ${head('内核', '没有固定内核的环境按下面的顺序用第一个已存在的内核目录；原内核保持不动，修复都在独立副本里。', openBtn)}
+      ${cur < 0 ? alert('warn', '<b>没有找到可用的内核</b>启动器会拒绝打开环境。请把原版内核解压到安装目录的 chromium 子目录。') : ''}
+      ${group('内核目录', rows, { sub: state.engines.version ? `当前版本 ${state.engines.version}` : '' })}
+      ${group('按环境固定', [row('pin', '把未固定的环境固定到当前内核', pinDesc, pinBtn)], { id: 'engine-pin' })}
+      <div class="sgroup">${alert('warn', '<b>切换内核会让已有环境的指纹一次性变化</b>含文字的 Canvas、音频、ClientRects、字体列表、系统字体名、语音列表、deviceMemory 和多数环境的 CPU 线程数都会变；已登录的账号可能因此遇到额外验证。固定内核可以避免自动换内核。')}</div>`);
+  }
+
+  /** 读内核目录（每次进内核页都重读：固定数量、验证状态会变） */
+  async function loadEngines() {
+    try {
+      const before = JSON.stringify(FP.state.engines);
+      await FP.loadEngines(true);
+      local.enginesError = '';
+      if (JSON.stringify(FP.state.engines) !== before) rerender('engine');
+    } catch (e) {
+      local.enginesError = e?.message || String(e);
+      if (FP.state.engines) FP.app.notify('刷新内核目录失败', { sub: local.enginesError, type: 'error', ms: 5000 });
+      else rerender('engine');
+    }
+  }
+
+  // ---------- 设置 ----------
+  function settings(state) {
+    const s = state.settings || {};
+    const o = state.overview;
+    const dir = (path, which) => (path ? `<span class="path" title="${esc(path)}">${esc(path)}</span><button class="btn" data-action="page-open-folder" data-dir="${which}">打开</button>`
+      : state.overviewError ? status('warn', '无法读取') : status('muted', '正在读取…'));
+    const theme = `<label class="combo" style="width:180px"><select data-ui="theme" aria-label="应用主题">${
+      [['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']].map(([v, l]) => `<option value="${v}"${state.theme === v ? ' selected' : ''}>${l}</option>`).join('')
+    }</select>${icon('chevronDown')}</label>`;
+    return page(`
+      ${head('设置', '这些设置只保存在本机。')}
+      ${group('外观', [
+        row('palette', '应用主题', '跟随系统时随 Windows 的浅色 / 深色自动切换。', theme),
+        row('menu', '收起导航栏', '只显示图标；也可以点导航栏顶部的菜单按钮。', toggle('data-ui-setting="navMini"', state.navMini, '收起导航栏')),
+        row('pane', '详细信息窗格', '在环境列表右侧显示选中环境的详细信息。', toggle('data-ui-setting="showPane"', state.showPane, '详细信息窗格')),
+      ], { id: 'set-look' })}
+      ${group('打开环境', [
+        row('play', '打开或关闭多个环境前确认', '一次打开或关闭 2 个或更多环境时先确认。', toggle('data-setting="confirmBatch"', s.confirmBatch ?? true, '打开或关闭多个环境前确认')),
+      ], { id: 'set-launch' })}
+      ${group('目录', [
+        row('folder', '安装目录', '内核、启动器、隐私扩展和环境目录都在这里。', dir(o?.installDir, 'install')),
+        row('folder', '环境目录', '每个环境一个文件夹，里面是 fingerprint.json 和浏览器数据。移到回收站的环境从 Windows 回收站还原后，点列表的「刷新」。', dir(o?.profilesDir, 'profiles')),
+      ], { id: 'set-dirs' })}
+      ${group('关于', [
+        row('logo', '指纹浏览器', `启动器本地运行，不联网、不收集数据。界面原型 0.3${o?.engine?.version ? ` · 内核 ${esc(o.engine.version)}` : ''}`),
+        row('keyboard', '快捷键', 'Ctrl+K 搜索；Alt+N 新建；列表里 Enter 打开、F2 编辑、Delete 移到回收站、Ctrl+A 全选、Shift+F10 菜单；表单里 Ctrl+Enter 保存。'),
+      ], { id: 'set-about' })}`);
+  }
+
+  // ---------- 注册 ----------
+  FP.pages = Object.assign(FP.pages || {}, { protection, network, engine, settings });
+  FP.pageEnter = Object.assign(FP.pageEnter || {}, {
+    engine: () => { loadEngines(); },
+    // 端口检测结果只在这一次停留里有效（端口状态随时会变）；进页面的微任务里清掉，画面上看不到旧结果
+    network: () => { if (local.ports.size) { local.ports.clear(); rerender('network'); } },
+  });
+
+  Object.assign(FP.actions, {
+    async 'recheck-network'() {
+      if (local.checking) return;
+      local.checking = true;
+      rerender('network');
+      try {
+        const n = await api.runNetworkCheck();
+        if (FP.state.overview) FP.state.overview = { ...FP.state.overview, network: n };
+        const w = FP.networkWarnings(n);
+        FP.app.notify('检测完成', { sub: w.length ? `有 ${w.length} 项需注意` : '没有发现需注意的项', type: w.length ? 'warning' : 'success' });
+      } catch (e) {
+        FP.app.notify('检测失败', { sub: e?.message || String(e), type: 'error', ms: 5000 });
+      } finally {
+        local.checking = false;
+        const refocus = FP.state.page === 'network' && (!document.activeElement || document.activeElement === document.body);
+        rerender('network');
+        FP.app.renderHeader();
+        FP.app.renderNav();
+        if (refocus) document.querySelector('[data-action="recheck-network"]')?.focus();
+      }
+    },
+    /** 检测本机代理端口有没有程序在监听（只连 127.0.0.1）；结果留在这一页，换页后重新检测 */
+    async 'check-port'(el) {
+      const port = Number(el.dataset.port);
+      if (!port || local.ports.get(port)?.busy) return;
+      local.ports.set(port, { busy: true });
+      rerender('network');
+      try {
+        local.ports.set(port, { result: await api.checkLocalProxy(el.dataset.url) });
+      } catch (e) {
+        local.ports.set(port, { error: e instanceof FP.ValidationError ? Object.values(e.fields || {})[0] || e.message : e?.message || String(e) });
+      }
+      rerender('network');
+      document.querySelector(`[data-action="check-port"][data-port="${port}"]`)?.focus({ preventScroll: true });
+    },
+    /** 启动时没读到概览：重新读一次，成功后状态栏、导航和当前页一起更新 */
+    async 'reload-overview'() {
+      if (local.overviewLoading) return;
+      local.overviewLoading = true;
+      const pageId = FP.state.page;
+      if (pageId !== 'profiles' && pageId !== 'edit') FP.app.renderPage();
+      try {
+        FP.state.overview = await api.getOverview();
+        FP.state.overviewError = '';
+      } catch (e) {
+        FP.state.overviewError = e?.message || String(e);
+        FP.app.notify('仍然无法读取内核与网络状态', { sub: FP.state.overviewError, type: 'error', ms: 5000 });
+      } finally {
+        local.overviewLoading = false;
+        FP.app.renderHeader();
+        if (FP.state.page === 'profiles') FP.app.refreshList();
+        else if (FP.state.page === 'edit') FP.app.renderNav();
+        else FP.app.renderPage();
+      }
+    },
+    /** 把没有固定内核的环境固定到当前（自动选出的）内核；运行中的跳过（启动器也会拒绝） */
+    async 'pin-all'() {
+      const list = FP.state.engines?.engines || [];
+      const cur = list.find((e) => e.exists);
+      if (!cur || local.pinning) return;
+      const unpinned = FP.state.profiles.filter((p) => !p.configError && !(typeof p.engine === 'string' && p.engine));
+      const running = unpinned.filter((p) => p.running).map((p) => p.name);
+      const todo = unpinned.filter((p) => !p.running).map((p) => p.name);
+      if (!todo.length) {
+        FP.app.notify(running.length ? '没有固定的环境都在运行' : '所有环境都已固定内核', { sub: running.length ? '关闭它们的浏览器窗口后再固定' : '', type: 'info' });
+        return;
+      }
+      const yes = await FP.app.confirmDialog({
+        title: `把 ${todo.length} 个环境固定到当前内核？`,
+        body: `${FP.app.nameList(todo)}<p>固定到「${engineName(cur)}」。以后安装或删除别的内核，这些环境仍用它打开；它不在时拒绝打开，不会换用别的内核。${
+          running.length ? `另有 ${running.length} 个正在运行，会跳过。` : ''}</p>`,
+        ok: '固定',
+      });
+      if (!yes) return;
+      local.pinning = true;
+      rerender('engine');
+      let r = null;
+      try {
+        r = await api.pinProfiles(todo, cur.id);
+      } catch (e) {
+        FP.app.notify('没有固定', { sub: e?.message || String(e), type: 'error', ms: 6000 });
+      }
+      await FP.app.reloadList();
+      try { await FP.loadEngines(true); } catch { /* 固定数量下次进页面再读 */ }
+      local.pinning = false;
+      rerender('engine');
+      if (!r) return;
+      const updated = Array.isArray(r.updated) ? r.updated : [];
+      const failed = Array.isArray(r.failed) ? r.failed : [];
+      if (updated.length) FP.app.notify(`已把 ${updated.length} 个环境固定到「${cur.label}」`, { sub: '想改回自动，在编辑页的「内核」里选' });
+      if (failed.length) FP.app.failedNotice(`${failed.length} 个没有固定`, failed);
+    },
+    'build-engine'() { proto('构建内核'); },
+    'page-reload-engines'() { local.enginesError = ''; rerender('engine'); loadEngines(); },
+    async 'page-open-folder'(el) {
+      const install = el.dataset.dir === 'install';
+      try {
+        const r = await (install ? api.openInstallFolder() : api.openProfilesFolder());
+        FP.app.notify(install ? '已打开安装目录' : '已打开环境目录', { sub: r.path, type: 'info' });
+      } catch (e) {
+        FP.app.notify('打开失败', { sub: e?.message || String(e), type: 'error', ms: 5000 });
+      }
+    },
+  });
+
+  document.addEventListener('change', async (e) => {
+    const t = e.target;
+    if (t.matches('[data-setting]')) {
+      try {
+        FP.state.settings = await api.saveSettings({ [t.dataset.setting]: t.checked });
+        FP.app.notify('设置已保存', { ms: 1400 });
+      } catch (err) {
+        t.checked = !t.checked;
+        FP.app.notify('设置没有保存', { sub: err?.message || String(err), type: 'error', ms: 5000 });
+      }
+    } else if (t.matches('[data-ui-setting="navMini"]')) {
+      FP.state.navMini = t.checked;
+      FP.app.renderNav();
+      api.saveSettings({ navMini: t.checked }).catch(() => {});
+    } else if (t.matches('[data-ui-setting="showPane"]')) {
+      FP.state.showPane = t.checked;
+      api.saveSettings({ showPane: t.checked }).catch(() => {});
+    } else if (t.matches('[data-ui="theme"]')) {
+      FP.app.setTheme(t.value);
+    }
+  });
+})();

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <!-- 只加载本机文件；不允许任何网络请求、内联脚本和内联样式。预期值在 #e=<base64url JSON> 里，由启动器生成 -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; worker-src blob:; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>环境自检 · 指纹浏览器</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="../ui/css/tokens.css">
+  <link rel="stylesheet" href="check.css">
+</head>
+<body class="body--light">
+  <main class="page" id="fp-check" aria-busy="true">
+    <header class="page-head">
+      <div class="page-head__text">
+        <h1 class="page-title">环境自检</h1>
+        <p class="page-sub" id="fp-sub">把网页实际看到的值与这个环境的预期值逐项比对 · 只在本机比对，不联网、不上传</p>
+      </div>
+      <div class="page-head__actions">
+        <button class="btn" id="fp-rerun" type="button" disabled><span class="ic" aria-hidden="true">&#xE72C;</span><span>重新检测</span></button>
+        <button class="btn btn--accent" id="fp-copy" type="button" disabled><span class="ic" aria-hidden="true">&#xE8C8;</span><span>复制报告</span></button>
+      </div>
+    </header>
+    <div class="summary" id="fp-summary" aria-live="polite">
+      <span class="ring" aria-hidden="true"></span><span>正在采集…</span>
+    </div>
+    <p class="status-line" id="fp-status" role="status" aria-live="polite"></p>
+    <div class="banner" id="fp-banner"></div>
+    <section class="groups" id="fp-groups" aria-label="比对结果"></section>
+    <section class="observed" id="fp-observed" aria-label="采集结果"></section>
+  </main>
+  <script src="check.js"></script>
+</body>
+</html>
