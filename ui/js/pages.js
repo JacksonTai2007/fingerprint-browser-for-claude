@@ -8,12 +8,11 @@
   const FP = window.FP;
   const { api, icon, esc } = FP;
 
-  const local = { checking: false, enginesError: '', overviewLoading: false, ports: new Map(), pinning: false };
-  const proto = (what) => FP.app.notify(`${what}：界面原型，尚未接入启动器`, { type: 'info' });
+  const local = { checking: false, enginesError: '', overviewLoading: false, ports: new Map(), pinning: false, polling: false };
   const rerender = (page) => { if (FP.state.page === page) FP.app.renderPage(); };
 
   // ---------- 标记（参数里的 HTML 都已转义） ----------
-  const row = (ic, title, desc = '', side = '') => `<div class="scard">${ic ? icon(ic, 'scard__icon') : ''}<div class="scard__body"><div class="scard__title">${title}</div>${
+  const row = (ic, title, desc = '', side = '') => `<div class="scard">${!ic ? '' : ic[0] === '<' ? ic : icon(ic, 'scard__icon')}<div class="scard__body"><div class="scard__title">${title}</div>${
     desc ? `<div class="scard__desc">${desc}</div>` : ''}</div>${side ? `<div class="scard__side">${side}</div>` : ''}</div>`;
   /** tone：ok | warn | muted */
   const status = (tone, text) => `<span class="status status--${tone}">${tone === 'muted' ? '<span class="dot"></span>' : FP.sevIcon(tone)}${esc(text)}</span>`;
@@ -271,10 +270,12 @@
   const CHECK_TEXT = {
     ok: '清单相符<span class="weak">（只核对内核名称、配方和 chrome.dll 大小，不核对文件内容）</span>',
     unverified: '<span class="fwarn" title="没有构建清单 fp-engine.json（旧构建）：照常使用，但确认不了目录里是不是这个内核">未验证（旧构建，没有构建清单）</span>',
-    mismatch: '<span class="fwarn">构建清单与目录不符，拒绝启动</span>',
+    mismatch: '<span class="fwarn">构建清单与目录不符，拒绝启动：请重新运行安装程序</span>',
   };
+  /** 没有固定在最新内核上的固定环境（配置损坏的不算）：可以改回自动，跟着用最新内核 */
+  const pinnedOld = (state, newest) => state.profiles.filter((p) => !p.configError && typeof p.engine === 'string' && p.engine && p.engine !== newest.id);
   function engine(state) {
-    // 内核目录来自 listEngines，不依赖概览
+    // 内核目录来自 listEngines，不依赖概览。第一个是最新内核（启动器的选择顺序），没装也列出；没装的旧内核只在有环境固定到它时列出
     const list = state.engines?.engines;
     const openBtn = `<button class="btn" data-action="page-open-folder" data-dir="install">${icon('folder')}打开安装目录</button>`;
     if (!list) {
@@ -282,43 +283,59 @@
       return page(`${head('内核', '没有读到内核目录。', `<button class="btn" data-action="page-reload-engines">${icon('refresh')}重试</button>`)}
         ${alert('warn', `<b>读取失败</b>${esc(local.enginesError)}`)}`);
     }
-    const cur = list.findIndex((e) => e.exists);
-    const rows = list.map((e, i) => {
-      const after = cur >= 0 && i > cur;
+    const newest = list[0];
+    const curEngine = list.find((e) => e.exists) || null;
+    const build = state.engines.build;
+    const building = build?.state === 'running';
+    const block = state.engines.buildBlock || '';
+    const rows = list.filter((e) => e === newest || e.exists || Number(e.pinned) > 0).map((e) => {
       const feats = (e.features || []).map(esc).join(' · ');
       let desc = `<span class="mono">${esc(e.id)}\\chrome.exe</span>${feats ? ' · ' + feats : ''}`;
-      if (after) desc += e.id === 'chromium' ? '。原内核保持不动，可用于对照。' : '。自动选择时排在当前内核之后，只有固定到它的环境会用它。';
+      if (e.id === 'chromium') desc += '。上游原版，没有修复，可用于对照。';
+      else if (e !== newest && e !== curEngine) desc += '。旧内核，只有固定到它的环境会用。';
       const pinned = Number(e.pinned) || 0;
-      // 原版内核不是 repair_canvas.py 构建的，本来就没有构建清单：不算“未验证”
+      // 原版内核不是这个项目构建的，本来就没有构建清单：不算“未验证”
       const checkText = e.id === 'chromium' && e.check === 'unverified' ? '原版内核（不需要构建清单）' : CHECK_TEXT[e.check] || '';
-      const meta = [e.version && `版本 ${esc(e.version)}`, e.exists && checkText,
+      const missing = e === newest && !e.exists && !building
+        && (block ? `<span class="fwarn">${esc(block)}</span>` : '用安装目录里的原版内核在本机生成，约 430 MB，只要几秒；不联网，不改原版内核');
+      const meta = [e.version && `版本 ${esc(e.version)}`, e.exists && checkText, missing,
         pinned && (e.exists ? `${pinned} 个环境固定到这里` : `<span class="fwarn">${pinned} 个环境固定到这里，打开时会拒绝</span>`)].filter(Boolean);
       if (meta.length) desc += `<div class="scard__meta">${meta.join('<span class="sep">·</span>')}</div>`;
       let side;
       if (e.exists && e.check === 'mismatch') side = status('warn', '不能使用');
-      else if (i === cur) side = status('ok', '正在使用');
+      else if (e === curEngine) side = status('ok', e === newest ? '默认' : '正在使用');
       else if (e.exists) side = status('muted', '已就绪');
-      else if (e.id === 'chromium') side = status('muted', '未安装');
-      else if (after) side = status('muted', '未构建');
-      else side = `${status('muted', '未构建')}<button class="btn" data-action="build-engine">${icon('repair')}构建</button>`;
-      return row('chip', `${i + 1}. ${esc(e.label)}`, desc, side);
+      else if (e !== newest) side = status('muted', '未安装');
+      else if (building) side = `<span class="status status--muted"><span class="ring" aria-hidden="true"></span><span data-build-text role="status">${esc(buildText(build))}</span></span>`;
+      else side = `${status('muted', '未安装')}<button class="btn btn--accent" data-action="build-engine"${block ? ' disabled' : ''}>${icon('repair')}安装</button>`;
+      return row('chip', `${esc(e.label)}${e === newest ? '<span class="tag tag--accent">最新</span>' : ''}`, desc, side);
     });
     const ready = !state.loading;
     const unpinned = ready ? state.profiles.filter((p) => !p.configError && !(typeof p.engine === 'string' && p.engine)) : [];
-    const curEngine = cur >= 0 ? list[cur] : null;
     const pinDesc = !ready ? '正在读取环境…' : !curEngine ? '没有可用的内核，不能固定。'
-      : unpinned.length ? `${unpinned.length} 个环境没有固定内核，跟随自动选择（当前 ${engineName(curEngine)}）。固定后，安装或删除别的内核不会改变它们用的内核；固定的内核不在时拒绝打开，不会换用别的内核。`
+      : unpinned.length ? `${unpinned.length} 个环境没有固定内核，用默认的「${engineName(curEngine)}」；装了更新的内核后会自动换用，指纹随之变化一次。固定后就只用现在这个内核，它不在时拒绝打开，不会换用别的。`
         : '所有环境都已固定内核。';
     const canPin = ready && !!curEngine && curEngine.check !== 'mismatch' && unpinned.length > 0 && !local.pinning;
-    const pinBtn = `<button class="btn" data-action="pin-all" title="把未固定的环境固定到当前内核" aria-label="把未固定的环境固定到当前内核"${canPin ? '' : ' disabled'}>${
-      local.pinning ? '<span class="ring" aria-hidden="true"></span>' : icon('pin')}全部固定…</button>`;
+    const ring = '<span class="ring" aria-hidden="true"></span>';
+    const pinBtn = `<button class="btn" data-action="pin-all" title="把没有固定内核的环境固定到当前内核" aria-label="把没有固定内核的环境固定到当前内核"${canPin ? '' : ' disabled'}>${
+      local.pinning ? ring : icon('pin')}全部固定…</button>`;
+    const old = ready && newest.exists ? pinnedOld(state, newest) : [];
+    const canUnpin = old.length > 0 && newest.check !== 'mismatch' && !local.pinning;
+    const failed = build?.state === 'failed';
     return page(`
-      ${head('内核', '没有固定内核的环境按下面的顺序用第一个已存在的内核目录；原内核保持不动，修复都在独立副本里。', openBtn)}
-      ${cur < 0 ? alert('warn', '<b>没有找到可用的内核</b>启动器会拒绝打开环境。请把原版内核解压到安装目录的 chromium 子目录。') : ''}
-      ${group('内核目录', rows, { sub: state.engines.version ? `当前版本 ${state.engines.version}` : '' })}
-      ${group('按环境固定', [row('pin', '把未固定的环境固定到当前内核', pinDesc, pinBtn)], { id: 'engine-pin' })}
-      <div class="sgroup">${alert('warn', '<b>切换内核会让已有环境的指纹一次性变化</b>含文字的 Canvas、音频、ClientRects、字体列表、系统字体名、语音列表、deviceMemory 和多数环境的 CPU 线程数都会变；已登录的账号可能因此遇到额外验证。固定内核可以避免自动换内核。')}</div>`);
+      ${head('内核', '新环境和没有固定内核的环境都用最新的内核；也可以在编辑页给单个环境固定某个内核。', openBtn)}
+      ${!curEngine ? alert('warn', `<b>没有找到可用的内核</b>启动器会拒绝打开环境。${block ? '请重新运行安装程序，它自带最新内核。' : '请安装最新内核。'}`)
+        : !newest.exists && !building ? alert('warn', `<b>最新内核还没有安装</b>没有固定内核的环境现在用的是「${engineName(curEngine)}」，安装后会自动换用最新内核。`) : ''}
+      ${failed ? alert('error', `<b>没有装好最新内核</b>${esc(build.message || '原因不明')}。没有留下半成品，可以再试一次。`) : ''}
+      ${group('内核目录', rows, { sub: state.engines.version ? `默认版本 ${state.engines.version}` : '' })}
+      ${group('已有环境', [
+        row('pin', '跟随默认内核的环境', pinDesc, pinBtn),
+        old.length ? row('history', '固定在旧内核上的环境', `${names(old.map((p) => p.name))} 共 ${old.length} 个，不会自动换用最新内核。改用后指纹会变化一次。`,
+          `<button class="btn" data-action="use-latest"${canUnpin ? '' : ' disabled'}>${local.pinning ? ring : icon('refresh')}改用最新内核…</button>`) : '',
+      ], { id: 'engine-pin' })}
+      <div class="sgroup">${alert('warn', '<b>换内核会让已有环境的指纹变化一次</b>含文字的 Canvas、音频、ClientRects、字体列表、系统字体名、语音列表、deviceMemory 和多数环境的 CPU 线程数都会变，像浏览器升级一样；已登录的账号可能因此遇到额外验证。')}</div>`);
   }
+  const buildText = (b) => (b && b.percent >= 99 ? '正在核对…' : `正在安装 ${Number(b?.percent) || 0}%`);
 
   /** 读内核目录（每次进内核页都重读：固定数量、验证状态会变） */
   async function loadEngines() {
@@ -327,11 +344,62 @@
       await FP.loadEngines(true);
       local.enginesError = '';
       if (JSON.stringify(FP.state.engines) !== before) rerender('engine');
+      // 刷新页面时构建可能还在跑：接着看进度
+      if (FP.state.engines?.build?.state === 'running') watchBuild();
     } catch (e) {
       local.enginesError = e?.message || String(e);
       if (FP.state.engines) FP.app.notify('刷新内核目录失败', { sub: local.enginesError, type: 'error', ms: 5000 });
       else rerender('engine');
     }
+  }
+
+  const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+  /** 看着本机构建跑完：只改进度文字，不重画整页；结束后概览、语言包名单和列表一起更新。换页后继续看，重复调用只有一个在跑 */
+  async function watchBuild() {
+    if (local.polling) return;
+    local.polling = true;
+    let misses = 0;
+    try {
+      while (FP.state.engines?.build?.state === 'running') {
+        await pause(350);
+        try { await FP.loadEngines(true); misses = 0; } catch (e) { if (++misses >= 5) throw e; continue; }
+        const el = document.querySelector('[data-build-text]');
+        if (el) el.textContent = buildText(FP.state.engines.build);
+      }
+      const b = FP.state.engines?.build;
+      if (b?.state === 'done') {
+        await Promise.allSettled([
+          api.getOverview().then((o) => { FP.state.overview = o; FP.state.overviewError = ''; }),
+          FP.loadChoices(true),
+        ]);
+        await FP.app.reloadList();
+        FP.app.notify('最新内核已经装好，现在是默认内核', { sub: '正在运行的环境关闭后再打开才会换用它', ms: 6000 });
+      } else if (b?.state === 'failed') FP.app.notify('没有装好最新内核', { sub: b.message || '', type: 'error', ms: 8000 });
+    } catch (e) {
+      FP.app.notify('读不到安装进度', { sub: e?.message || String(e), type: 'error', ms: 6000 });
+    } finally {
+      local.polling = false;
+      FP.app.renderHeader();
+      FP.app.renderNav();
+      rerender('engine');
+      rerender('protection');
+    }
+  }
+  /** 批量固定或改回自动（engineId 为 null），改完刷新列表和内核页；返回接口的结果，失败时已经提示过、返回 null */
+  async function pinBatch(todo, engineId, failTitle) {
+    local.pinning = true;
+    rerender('engine');
+    let r = null;
+    try {
+      r = await api.pinProfiles(todo, engineId);
+    } catch (e) {
+      FP.app.notify(failTitle, { sub: e?.message || String(e), type: 'error', ms: 6000 });
+    }
+    await FP.app.reloadList();
+    try { await FP.loadEngines(true); } catch { /* 固定数量下次进页面再读 */ }
+    local.pinning = false;
+    rerender('engine');
+    return r && { updated: Array.isArray(r.updated) ? r.updated : [], failed: Array.isArray(r.failed) ? r.failed : [] };
   }
 
   // ---------- 设置 ----------
@@ -358,7 +426,11 @@
         row('folder', '环境目录', '每个环境一个文件夹，里面是 fingerprint.json 和浏览器数据。移到回收站的环境从 Windows 回收站还原后，点列表的「刷新」。', dir(o?.profilesDir, 'profiles')),
       ], { id: 'set-dirs' })}
       ${group('关于', [
-        row('logo', '指纹浏览器', `启动器本地运行，不联网、不收集数据。界面原型 0.3${o?.engine?.version ? ` · 内核 ${esc(o.engine.version)}` : ''}`),
+        row('<img class="scard__logo" src="img/logo.svg" alt="">', `指纹浏览器${o?.version ? ` ${esc(o.version)}` : ''}`,
+          `${o?.engine ? `内核：${engineName(o.engine)}。` : ''}只在本机运行，不联网、不收集数据，也不自动检查更新；「查看新版本」用系统默认浏览器打开发布页。`,
+          `<button class="btn" data-action="open-release-page">${icon('world')}查看新版本</button>`),
+        row('note', '许可证', '启动器和界面使用 MIT 许可证；内核基于 fingerprint-chromium（BSD-3-Clause）和 Chromium，修改内容见源码仓库。许可证全文在安装目录的 LICENSE.txt 和 THIRD-PARTY-NOTICES.txt。',
+          `<button class="btn" data-action="page-open-folder" data-dir="install">${icon('folder')}打开</button>`),
         row('keyboard', '快捷键', 'Ctrl+K 搜索；Alt+N 新建；列表里 Enter 打开、F2 编辑、Delete 移到回收站、Ctrl+A 全选、Shift+F10 菜单；表单里 Ctrl+Enter 保存。'),
       ], { id: 'set-about' })}`);
   }
@@ -445,25 +517,64 @@
         ok: '固定',
       });
       if (!yes) return;
-      local.pinning = true;
-      rerender('engine');
-      let r = null;
-      try {
-        r = await api.pinProfiles(todo, cur.id);
-      } catch (e) {
-        FP.app.notify('没有固定', { sub: e?.message || String(e), type: 'error', ms: 6000 });
-      }
-      await FP.app.reloadList();
-      try { await FP.loadEngines(true); } catch { /* 固定数量下次进页面再读 */ }
-      local.pinning = false;
-      rerender('engine');
+      const r = await pinBatch(todo, cur.id, '没有固定');
       if (!r) return;
-      const updated = Array.isArray(r.updated) ? r.updated : [];
-      const failed = Array.isArray(r.failed) ? r.failed : [];
-      if (updated.length) FP.app.notify(`已把 ${updated.length} 个环境固定到「${cur.label}」`, { sub: '想改回自动，在编辑页的「内核」里选' });
-      if (failed.length) FP.app.failedNotice(`${failed.length} 个没有固定`, failed);
+      if (r.updated.length) FP.app.notify(`已把 ${r.updated.length} 个环境固定到「${cur.label}」`, { sub: '想改回自动，在编辑页的「内核」里选' });
+      if (r.failed.length) FP.app.failedNotice(`${r.failed.length} 个没有固定`, r.failed);
     },
-    'build-engine'() { proto('构建内核'); },
+    /** 把固定在旧内核上的环境改回自动：跟着用最新内核。运行中的跳过 */
+    async 'use-latest'() {
+      const newest = FP.state.engines?.engines?.[0];
+      if (!newest?.exists || local.pinning) return;
+      const old = pinnedOld(FP.state, newest);
+      const running = old.filter((p) => p.running).map((p) => p.name);
+      const todo = old.filter((p) => !p.running).map((p) => p.name);
+      if (!todo.length) {
+        FP.app.notify(running.length ? '这些环境都在运行' : '没有固定在旧内核上的环境', { sub: running.length ? '关闭它们的浏览器窗口后再改' : '', type: 'info' });
+        return;
+      }
+      const yes = await FP.app.confirmDialog({
+        title: `让 ${todo.length} 个环境改用最新内核？`,
+        body: `${FP.app.nameList(todo)}<p>取消固定，下次打开时用「${engineName(newest)}」。它们的指纹会变化一次，已登录的账号可能遇到额外验证；想换回来，可以在编辑页重新固定到旧内核。${
+          running.length ? `另有 ${running.length} 个正在运行，会跳过。` : ''}</p>`,
+        ok: '改用最新内核',
+      });
+      if (!yes) return;
+      const r = await pinBatch(todo, null, '没有改动');
+      if (!r) return;
+      if (r.updated.length) FP.app.notify(`${r.updated.length} 个环境下次打开时用最新内核`);
+      if (r.failed.length) FP.app.failedNotice(`${r.failed.length} 个没有改`, r.failed);
+    },
+    /** 用安装目录里的原版内核在本机构建最新内核：先说明会影响哪些环境 */
+    async 'build-engine'() {
+      const newest = FP.state.engines?.engines?.[0];
+      if (!newest || newest.exists || FP.state.engines.build?.state === 'running') return;
+      const auto = FP.state.profiles.filter((p) => !p.configError && !(typeof p.engine === 'string' && p.engine)).length;
+      const yes = await FP.app.confirmDialog({
+        title: `安装「${newest.label}」？`,
+        body: `<p>用安装目录里的原版内核在本机生成，约 430 MB，只要几秒；不联网，不改原版内核。</p>${auto
+          ? `<p>装好后它就是默认内核：${auto} 个没有固定内核的环境下次打开时会换用它，指纹各变化一次，已登录的账号可能遇到额外验证。不想变的环境，请先取消，用下面的「全部固定…」把它们固定到现在的内核。</p>` : ''}`,
+        ok: '安装',
+      });
+      if (!yes) return;
+      try {
+        FP.state.engines = await api.buildEngine();
+      } catch (e) {
+        FP.app.notify('不能安装最新内核', { sub: e?.message || String(e), type: 'error', ms: 8000 });
+        loadEngines();
+        return;
+      }
+      rerender('engine');
+      watchBuild();
+    },
+    async 'open-release-page'() {
+      try {
+        const r = await api.openReleasePage();
+        FP.app.notify('已用默认浏览器打开发布页', { sub: r.url, type: 'info' });
+      } catch (e) {
+        FP.app.notify('打开失败', { sub: e?.message || String(e), type: 'error', ms: 5000 });
+      }
+    },
     'page-reload-engines'() { local.enginesError = ''; rerender('engine'); loadEngines(); },
     async 'page-open-folder'(el) {
       const install = el.dataset.dir === 'install';

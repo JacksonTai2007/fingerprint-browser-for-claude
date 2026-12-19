@@ -160,6 +160,8 @@ PROFILES = {
 # (unverified), the original build with another version and a manifest that does not match (mismatch); the
 # Canvas + font build is not installed.
 OLD_VERSION = '149.0.7827.53'
+APP_VERSION = re.search(r"^\$FpVersion = '(\d+\.\d+\.\d+)'\r?$", (SOURCE / 'fp.ps1').read_text('utf-8-sig'), re.M).group(1)
+RELEASE_PAGE = 'https://github.com/JacksonTai2007/fingerprint-browser-for-claude/releases'
 NO_JA = [name for name in LOCALES if name not in ('ja', 'fil')]
 GPUS = [{'Name': 'NVIDIA GeForce RTX 4060 Laptop GPU', 'PNPDeviceID': 'PCI\\VEN_10DE&DEV_28E0&SUBSYS_0B751028&REV_A1\\4&2A1B3C4D&0&0008'},
         {'Name': 'Intel(R) UHD Graphics', 'PNPDeviceID': 'PCI\\VEN_8086&DEV_A788&SUBSYS_0B751028&REV_04\\3&11583659&0&10'}]
@@ -348,7 +350,7 @@ def make_install(root):
     make_engine(root, 'chromium-canvas-fixed-150', locales=NO_JA, version=None)
     make_engine(root, 'chromium', version=OLD_VERSION)
     write_manifest(root, 'chromium', size=1)
-    for item in ('fp.ps1', 'fp-ui.ps1'):
+    for item in ('fp.ps1', 'fp-ui.ps1', 'fp-engine.ps1'):
         shutil.copy2(SOURCE / item, root / item)
     for folder in ('ui', 'data', 'check'):
         shutil.copytree(SOURCE / folder, root / folder)
@@ -619,6 +621,9 @@ def main():
             status, hdrs, body = svc.raw('GET', '/js/app.js')
             assert status == 200 and hdrs['content-type'].startswith('text/javascript') and hdrs['cross-origin-resource-policy'] == 'same-origin'
             assert body == (SOURCE / 'ui/js/app.js').read_bytes()
+            for path, kind in (('img/logo.svg', 'image/svg+xml'), ('img/icon.png', 'image/png')):
+                status, hdrs, body = svc.raw('GET', '/' + path)
+                assert (status, hdrs['content-type'], body) == (200, kind, (SOURCE / 'ui' / path).read_bytes()), path
             for path in ('/js/mock-api.js', '/fp.ps1', '/fp-ui.ps1', '/../fp.ps1', '/%2e%2e/fp.ps1', '/js/../../fp.ps1', '/JS/APP.JS',
                          '/ui-data/settings.json', '/profiles/Account%20A/fingerprint.json', '/css/', '/js/app.js/', '/index.html.bak',
                          '/check/index.html', '/data/timezones.txt'):
@@ -709,6 +714,8 @@ def main():
                 assert profiles[name]['lastLaunched'] is None and profiles[name]['lastEngine'] is None, profiles[name]
                 (root / 'profiles' / name / 'state.json').unlink()
             overview = svc.ok('getOverview')
+            assert list(overview) == ['version', 'installDir', 'profilesDir', 'machine', 'engine', 'network'], list(overview)
+            assert overview['version'] == APP_VERSION
             assert overview['installDir'] == str(root) and overview['profilesDir'] == str(root / 'profiles')
             assert overview['machine'] == {'cpuThreads': os.cpu_count(), 'memoryBucket': memory_bucket(), 'uiLanguage': language,
                                            'gpus': [{'name': g['Name'], 'pnpDeviceId': g['PNPDeviceID']} for g in GPUS]}, overview['machine']
@@ -753,7 +760,15 @@ def main():
             assert svc.ok('runNetworkCheck')['tun'] == {'detected': True, 'adapter': 'Wintun', 'routed': None, 'routeError': ''}
             set_net(None)
             listing = svc.ok('listEngines')
-            assert listing['version'] == VERSION, listing
+            assert listing['version'] == VERSION and listing['build'] is None and listing['buildBlock'] == '', listing
+            # The newest engine is installed: nothing to build (a real build is checked on its own install directory below)
+            err = svc.error(400, 'buildEngine')
+            assert err['code'] == 'INVALID_CONFIG' and '已经装好' in err['message'], err
+            # The release page opens in the default browser: exactly this address, no arguments, nothing from the interface
+            count = len(lines(launches))
+            assert svc.ok('openReleasePage', 'https://example.invalid/') == {'url': RELEASE_PAGE}
+            assert len(lines(launches)) == count + 1 and last_launch() == {'FilePath': RELEASE_PAGE, 'Arguments': None}, last_launch()
+            launches.unlink()  # later checks count browser launches from nothing
             engines = listing['engines']
             assert [(e['id'], e['exists'], e['naturalMode'], e['version'], e['check'], e['pinned']) for e in engines] == [
                 ('chromium-privacy-150', True, True, VERSION, 'ok', 0),
@@ -1363,10 +1378,12 @@ def main():
             if svc.proc.returncode not in (None, 0, 1, -9) and svc.lines:
                 print('\n'.join(svc.lines[-20:]))
         window_check(root, env, launches)
+        single_window_check(root, env, launches)
     recycle_bin_function_check()
     alias_check()
     case_check()
     batch_identity_check()
+    engine_build_check()
     print('All UI service checks passed. No real browser profile was used.')
 
 
@@ -2273,6 +2290,167 @@ def window_check(root, env, launches):
           f'no debugging) and exits {elapsed:.0f}s later when it closes')
 
 
+# fp.ps1 -Ui with a stand-in browser that has a real window (class Chrome_WidgetWin_1): the process query reports it with
+# the --user-data-dir of this install directory, as Windows would.
+SINGLE_WRAPPER = r'''
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName, [string]$Filter)
+    if (-not (Test-Path -LiteralPath $env:TEST_PROCS)) { return }
+    foreach ($line in [IO.File]::ReadAllLines($env:TEST_PROCS)) {
+        if ($line -notmatch '^(\d+)\|(.*)$') { continue }
+        $id, $command = [int]$Matches[1], $Matches[2]
+        if (Get-Process -Id $id -ErrorAction SilentlyContinue) { [pscustomobject]@{ ProcessId = $id; CommandLine = $command } }
+    }
+}
+function Start-Process {
+    param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory, [switch]$PassThru)
+    [IO.File]::AppendAllText($env:TEST_LAUNCHES, (@{ FilePath = $FilePath } | ConvertTo-Json -Compress) + "`n", (New-Object Text.UTF8Encoding $false))
+    $si = New-Object Diagnostics.ProcessStartInfo $env:TEST_PYTHON, "`"$env:TEST_ROOT\stand_in.py`" --mode close --log `"$env:TEST_ROOT\si.log`" --ready `"$env:TEST_ROOT\si.ready`" --life 60"
+    $si.UseShellExecute = $false
+    $si.CreateNoWindow = $true
+    $p = [Diagnostics.Process]::Start($si)
+    $data = $ArgumentList | Where-Object { $_ -like '--user-data-dir=*' }
+    [IO.File]::WriteAllText($env:TEST_PROCS, "$($p.Id)|`"$FilePath`" $data")
+    return $p
+}
+& (Join-Path $env:TEST_ROOT 'fp.ps1') -Ui
+'''
+IDENTITY = r'''
+$ErrorActionPreference = 'Stop'
+$text = [IO.File]::ReadAllText($env:TEST_SERVICE)
+$from = $text.IndexOf('using System;')
+Add-Type -TypeDefinition $text.Substring($from, $text.IndexOf("'@", $from) - $from)
+[FingerprintBrowser.UiWindows]::GetIdentity([FingerprintBrowser.UiWindows]::MainWindow([int]$env:TEST_PID))
+'''
+
+
+def single_window_check(root, env, launches):
+    """One interface per install directory: while it is open another start only brings its window to the front; the window gets
+    its own taskbar identity; once it is closed the next start opens a new one."""
+    (root / 'single.ps1').write_text(SINGLE_WRAPPER, encoding='utf-8-sig')
+    (root / 'identity.ps1').write_text(IDENTITY, encoding='utf-8-sig')
+    (root / 'stand_in.py').write_text(STAND_IN, encoding='utf-8')
+    launches.unlink(missing_ok=True)
+    (root / FILES['TEST_PROCS']).unlink(missing_ok=True)
+    env = env | {'TEST_PYTHON': sys.executable, 'TEST_SERVICE': str(SOURCE / 'fp-ui.ps1')}
+    run = [PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File']
+    quiet = dict(creationflags=subprocess.CREATE_NO_WINDOW)
+    first = subprocess.Popen([*run, str(root / 'single.ps1')], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **quiet)
+    try:
+        ready = root / 'si.ready'
+        for _ in range(300):
+            if ready.exists() and ready.read_text() or first.poll() is not None:
+                break
+            time.sleep(.1)
+        assert first.poll() is None, first.stdout.read().decode('oem', 'replace')
+        pid = ready.read_text()
+        for _ in range(60):
+            r = subprocess.run([*run, str(root / 'identity.ps1')], env=env | {'TEST_PID': pid}, capture_output=True, timeout=60, **quiet)
+            if r.stdout.strip():
+                break
+            time.sleep(.2)
+        assert r.stdout.decode('oem').strip() == 'FingerprintBrowser.Manager', (r.stdout, r.stderr)
+        started = time.time()
+        second = subprocess.run([*run, str(root / 'single.ps1')], env=env, capture_output=True, timeout=60, **quiet)
+        took = time.time() - started
+        assert second.returncode == 0 and took < 15, (second.returncode, took, second.stdout.decode('oem', 'replace'))
+        assert first.poll() is None and len(lines(launches)) == 1, 'the second start opened another window or ended the first service'
+        subprocess.run(['taskkill', '/F', '/PID', pid], capture_output=True, **quiet)
+        assert first.wait(timeout=30) == 0, first.stdout.read().decode('oem', 'replace')
+        ready.unlink()
+        third = subprocess.Popen([*run, str(root / 'single.ps1')], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **quiet)
+        for _ in range(300):
+            if ready.exists() and ready.read_text():
+                break
+            time.sleep(.1)
+        assert len(lines(launches)) == 2, 'the interface did not open again after it was closed'
+        subprocess.run(['taskkill', '/F', '/PID', ready.read_text()], capture_output=True, **quiet)
+        assert third.wait(timeout=30) == 0
+    finally:
+        if first.poll() is None:
+            first.kill()
+    installer = (SOURCE / 'packaging/FingerprintBrowser.iss').read_text('utf-8-sig')
+    assert installer.count('AppUserModelID: "FingerprintBrowser.Manager"') == 2, 'the shortcuts use another taskbar identity than the window'
+    print(f'PASS: one interface per install directory: a second start activates the open window ({took:.1f}s, exit 0, nothing launched), the window '
+          'carries the taskbar identity of the installed shortcuts, and a new window opens once the old one is closed')
+
+
+def engine_build_check():
+    """buildEngine on an install directory that only has a (synthetic) original engine: progress, the new default engine, launches with it,
+    and a failed or impossible build."""
+    from test_engine_build import synthetic
+    with tempfile.TemporaryDirectory(prefix='fp-ui build-') as directory:
+        root = Path(directory).resolve()
+        patched = synthetic(root, size=60 << 20)
+        patch = (root / 'data/engine_privacy_150.json').read_bytes()
+        shutil.rmtree(root / 'data')
+        make_engine(root, 'chromium-privacy-150')  # only its language packs, for the fake original engine
+        for pak in (root / 'chromium-privacy-150/locales').iterdir():
+            shutil.copy2(pak, root / 'chromium/locales' / pak.name)
+        shutil.rmtree(root / 'chromium-privacy-150')
+        for item in ('fp.ps1', 'fp-ui.ps1', 'fp-engine.ps1'):
+            shutil.copy2(SOURCE / item, root / item)
+        for folder in ('ui', 'data', 'check'):
+            shutil.copytree(SOURCE / folder, root / folder)
+        (root / 'data/engine_privacy_150.json').write_bytes(patch)
+        shutil.copytree(SOURCE / 'extensions', root / 'extensions', ignore=shutil.ignore_patterns('_metadata'))
+        (root / 'wrapper.ps1').write_text(WRAPPER, encoding='utf-8-sig')
+        (root / FILES['TEST_BIN']).mkdir()
+        fx = Fixture(root)
+        fx.write('旧环境', dict(seed=4242, platform='windows', brand='Chrome', timezone='UTC', lang='en-US'))
+        svc = Service(root, env_for(root))
+        try:
+            def engines():
+                listing = svc.ok('listEngines')
+                return listing, {e['id']: e for e in listing['engines']}['chromium-privacy-150']
+
+            def finish(listing):
+                states = []
+                for _ in range(600):
+                    states.append(listing['build'])
+                    if listing['build']['state'] != 'running':
+                        return states
+                    time.sleep(.02)
+                    listing = svc.ok('listEngines')
+                raise AssertionError(states[-3:])
+            listing, newest = engines()
+            assert not newest['exists'] and listing['build'] is None and listing['buildBlock'] == '', listing
+            assert svc.ok('getOverview')['engine']['id'] == 'chromium'
+            begun = svc.ok('buildEngine')
+            assert begun['build']['state'] in ('running', 'done') and begun['buildBlock'] == '', begun['build']
+            if begun['build']['state'] == 'running':
+                assert svc.ok('buildEngine')['build']['state'] in ('running', 'done'), 'a second click while building is not an error'
+            states = finish(begun)
+            assert states[-1] == {'state': 'done', 'percent': 100, 'message': ''}, states[-1]
+            percents = [s['percent'] for s in states]
+            assert percents == sorted(percents) and all(p < 100 for p in percents[:-1]), percents
+            listing, newest = engines()
+            assert newest['exists'] and newest['check'] == 'ok' and newest['version'] == VERSION, newest
+            assert (root / 'chromium-privacy-150/chrome.dll').read_bytes() == patched
+            assert svc.ok('getOverview')['engine']['id'] == 'chromium-privacy-150' and listing['engines'][0] == newest
+            svc.ok('launchProfile', '旧环境')
+            launch = json.loads(fx.lines('TEST_LAUNCHES')[-1])
+            assert launch['FilePath'] == str(fx.chrome) and '--disable-spoofing=canvas,audio,clientrects' in launch['Arguments'], launch
+            assert svc.error(400, 'buildEngine')['code'] == 'INVALID_CONFIG'
+            # A build that fails leaves the reason and no directory; the launcher goes on with the engine it has
+            shutil.rmtree(root / 'chromium-privacy-150')
+            dll = root / 'chromium/chrome.dll'
+            good = dll.read_bytes()
+            dll.write_bytes(good[:-1] + bytes([good[-1] ^ 1]))
+            last = finish(svc.ok('buildEngine'))[-1]
+            assert last['state'] == 'failed' and 'SHA-256' in last['message'], last
+            assert not [p.name for p in root.iterdir() if p.name.startswith('chromium-privacy-150')]
+            assert svc.ok('getOverview')['engine']['id'] == 'chromium'
+            dll.write_bytes(b'another version')
+            err = svc.error(409, 'buildEngine')
+            assert err['code'] == 'ENGINE_MISSING' and VERSION in err['message'] and svc.ok('listEngines')['buildBlock'] == err['message'], err
+        finally:
+            svc.stop()
+    print(f'PASS: buildEngine makes the newest engine from the original one in the background ({len(states)} polls, rising progress), it becomes the '
+          'default for unpinned profiles at once; repeated clicks, a failed build and an unsuitable original engine are handled')
+
+
 # ---------- the mock data layer (ui/js/mock-api.js) against the service ----------
 # The same call sequence runs on both sides; results are compared by shape (keys, nesting, value types; null matches
 # anything), errors by code and field names. New names only, so the fixture's own profiles are not touched.
@@ -2282,6 +2460,8 @@ PARITY_STEPS = [
     ('running', 'listRunning', []),
     ('choices', 'getChoices', []),
     ('engines', 'listEngines', []),
+    ('build-installed', 'buildEngine', []),
+    ('release-page', 'openReleasePage', []),
     ('network', 'runNetworkCheck', []),
     ('seed', 'randomSeed', []),
     ('identity', 'suggestIdentity', ['123456']),
@@ -2386,7 +2566,7 @@ def api_parity_check(svc, fx):
             for m in re.finditer(r'^    async (\w+)\(([^)]*)\)', mblock, re.M)}
     api = re.findall(r"^\s+(\w+): method\('(\w+)'\)", (SOURCE / 'ui/js/api.js').read_text('utf-8'), re.M)
     assert api and all(a == b for a, b in api), api
-    assert set(service) == set(mock) == {a for a, _ in api} and len(service) == 25, (sorted(service), sorted(mock), api)
+    assert set(service) == set(mock) == {a for a, _ in api} and len(service) == 27, (sorted(service), sorted(mock), api)
     assert service == mock, {k: (service[k], mock[k]) for k in service if service[k] != mock[k]}
     assert {m for _, m, _ in PARITY_STEPS} == set(service), 'every function is exercised'
 
@@ -2431,7 +2611,7 @@ def api_parity_check(svc, fx):
         problems += [f'{label}{d}' for d in shape_diff(shape(a['value']), shape(b['value']))]
     assert not problems, '\n'.join(problems)
     assert got['choices']['value']['brands'] == mocked['choices']['value']['brands'] == ['Chrome', 'Edge', '']
-    print(f'PASS: mock-api.js, api.js and $UiMethods list the same 25 functions and parameters; {len(PARITY_STEPS)} calls give '
+    print(f'PASS: mock-api.js, api.js and $UiMethods list the same 27 functions and parameters; {len(PARITY_STEPS)} calls give '
           'the same payload shapes, error codes and field names on the mock and the service')
 
 
@@ -2807,9 +2987,26 @@ def ui_check(svc, root, config):
             until("FP.state.page === 'profiles' && FP.state.selected.has('界面新建')", 'created')
             cfg = config('界面新建')
             assert cfg['platform'] == 'windows' and cfg['timezone'] == 'America/New_York' and 'hardwareConcurrency' in cfg, cfg
+            # The engine page marks the newest engine as the default and offers nothing to install when it is there; an engine that is
+            # not installed is listed only because a profile is pinned to it. The settings page shows the version of the launcher.
+            ev("document.querySelector('.nav [data-page=engine]').click()", wait=False)
+            until("FP.state.page === 'engine' && !!document.querySelector('#engine-pin')", 'engine page')
+            cards = ev("[...document.querySelector('.page .sgroup__cards').children].map((c) => [c.querySelector('.scard__title').innerText, "
+                       "c.querySelector('.scard__side').innerText.replace(/[^\\u4e00-\\u9fff]/g, '')])")
+            assert cards == [['150 隐私内核最新', '默认'], ['150 修复内核（Canvas + CJK 字体）', '未安装'], ['150 修复内核（Canvas）', '已就绪'],
+                             ['原版内核（Canvas 伪装禁用）', '已就绪']], cards
+            unpin = "FP.state.profiles.filter((p) => p.engine === 'chromium-canvas-font-fixed-150').length"
+            assert ev(unpin) == 1 and not ev("FP.state.engines.engines[1].exists"), 'fixture: one profile pinned to an engine that is not installed'
+            assert not ev("!!document.querySelector('[data-action=build-engine]')"), 'nothing to install'
+            assert ev("!!document.querySelector('[data-action=use-latest]')"), 'profiles pinned to an older engine can follow the newest one again'
+            ev("document.querySelector('.nav [data-page=settings]').click()", wait=False)
+            until("FP.state.page === 'settings' && !!document.querySelector('#set-about')", 'settings page')
+            assert f'指纹浏览器 {APP_VERSION}' in ev("document.querySelector('#set-about').innerText"), 'version in the about section'
+            until("document.images.length === 2 && [...document.images].every((i) => i.complete && i.naturalWidth > 0)", 'logo images loaded')
             errs = ev('window.__errs')
             assert not errs, errs
-            print('PASS: the real interface loads through the service, drops the token from the address, edits and creates environments')
+            print('PASS: the real interface loads through the service, drops the token from the address, edits and creates environments; '
+                  'the engine page marks the newest engine as the default and the settings page shows the version')
 
             # The switch preview (util.js launchArgs on this service's listProfiles / getOverview / listEngines) must be
             # exactly what the launcher passes: old profiles, and gpu / fullVersion / localProxy / engine / noise / macOS.

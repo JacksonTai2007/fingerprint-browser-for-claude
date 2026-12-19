@@ -183,7 +183,6 @@
 
   // ---------- 标题栏、导航、状态栏 ----------
   function renderChrome() {
-    $('#app-icon').innerHTML = icon('logo');
     $('#search-icon')?.insertAdjacentHTML('afterend', icon('search'));
     $('#search-icon')?.remove();
     $('#search-clear').innerHTML = icon('x');
@@ -239,7 +238,7 @@
     const e = state.overview?.engine;
     const foot = e
       ? `<div class="nav-foot"><b><span class="dot ${e.naturalMode ? 'dot--ok' : 'dot--warn'}"></span>${esc(e.label)}</b>${
-        esc([e.naturalMode ? '自然模式' : '部分防护需要隐私内核', e.version].filter(Boolean).join(' · '))}</div>`
+        esc([e.naturalMode ? '自然模式' : '不是最新内核', e.version].filter(Boolean).join(' · '))}</div>`
       : state.overview ? `<div class="nav-foot"><b>${FP.sevIcon('warn')}没有可用的内核</b>暂时不能打开环境</div>`
         : state.overviewError ? `<div class="nav-foot"><b>${FP.sevIcon('warn')}无法读取内核状态</b></div>` : '';
     const html = `<button class="nav-item nav-item--toggle" data-action="toggle-nav" title="${state.navMini ? '展开导航' : '收起导航'}"

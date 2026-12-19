@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <!-- 只运行本目录的脚本（没有内联脚本和 on* 属性）；内联 style 属性仍要用。接入启动器的本机接口时，把它的源加进 connect-src -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
-  <link rel="icon" href="data:,">
+  <link rel="icon" type="image/png" href="img/icon.png">
   <title>指纹浏览器</title>
   <link rel="stylesheet" href="css/tokens.css">
   <link rel="stylesheet" href="css/app.css">
@@ -14,7 +14,7 @@
 <body class="body--light">
   <div class="app" id="app">
     <header class="titlebar">
-      <div class="titlebar__app"><span class="app-icon" id="app-icon"></span><span>指纹浏览器</span></div>
+      <div class="titlebar__app"><img class="app-icon" src="img/logo.svg" alt=""><span>指纹浏览器</span></div>
       <label class="search" id="search-box">
         <span id="search-icon"></span>
         <input id="search" type="search" placeholder="搜索名称、分组、备注、时区或种子" autocomplete="off" spellcheck="false" aria-label="搜索环境（名称、分组、备注、时区、语言或种子）">

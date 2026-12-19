@@ -651,7 +651,7 @@
         text: '启动器会拒绝打开这个环境，不会换用别的内核；请安装这个内核，或在编辑页把内核改回自动。' });
     } else if (engine?.check === 'mismatch') {
       out.push({ kind: 'engine', level: 'warn', tag: '内核不符', title: `内核「${engine.label}」的构建清单与目录不符`,
-        text: '启动器会拒绝用这个内核打开环境；请重新构建这个内核。' });
+        text: '启动器会拒绝用这个内核打开环境；可能是安装中断了，请重新运行安装程序。' });
     } else if (engine && engine.exists !== false && !engine.version && p.fullVersion === 'engine' && p.brand === 'Chrome') {
       out.push({ kind: 'engine', level: 'warn', tag: '取不到版本', title: `取不到内核「${engine.label}」的版本`,
         text: '完整版本号设为与内核一致时，启动器会拒绝打开；可以在编辑页改成按种子。' });

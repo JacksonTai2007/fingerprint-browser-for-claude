@@ -79,6 +79,8 @@
     suggestIdentity: method('suggestIdentity'),
     runNetworkCheck: method('runNetworkCheck'),
     listEngines: method('listEngines'),
+    buildEngine: method('buildEngine'),
+    openReleasePage: method('openReleasePage'),
     getSettings: method('getSettings'),
     saveSettings: method('saveSettings'),
   };

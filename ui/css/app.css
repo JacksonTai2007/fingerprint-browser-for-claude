@@ -88,11 +88,7 @@ ul { padding: 0; list-style: none; }
 /* 标题栏 */
 .titlebar { grid-column: 1 / -1; position: relative; display: flex; align-items: center; gap: 12px; padding-left: 16px; min-width: 0; }
 .titlebar__app { display: flex; align-items: center; gap: 12px; font-size: 12px; white-space: nowrap; }
-.app-icon {
-  width: 20px; height: 20px; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center;
-  background: linear-gradient(135deg, #2b88d8, #005fb8); color: #fff;
-}
-.app-icon .ic { font-size: 13px; }
+.app-icon { width: 20px; height: 20px; flex: none; }
 .search {
   position: absolute; left: 50%; top: 8px; transform: translateX(-50%);
   width: min(480px, calc(100% - 440px)); min-width: 220px; height: 32px;
@@ -390,6 +386,7 @@ textarea.input { display: block; height: auto; min-height: 72px; padding: 6px 11
   background: var(--card); border: 1px solid var(--stroke-card); border-radius: var(--r-card);
 }
 .scard__icon { font-size: 20px; color: var(--text-1); }
+.scard__logo { width: 32px; height: 32px; flex: none; margin: 0 -6px; }
 .scard__body { flex: 1; min-width: 0; }
 .scard__title { font-size: 14px; line-height: 20px; }
 .scard__desc { font-size: 12px; line-height: 16px; color: var(--text-2); margin-top: 2px; overflow-wrap: anywhere; }

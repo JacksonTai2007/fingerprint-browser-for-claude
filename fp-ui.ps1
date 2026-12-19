@@ -9,6 +9,7 @@
   Content-Type 必须是 application/json，否则 403 / 401 / 415。从不返回 Access-Control-Allow-* 头，预检一律拒绝。
 - 所有输入在这里按 fp.ps1 的同一套规则重新校验，不信任界面。
 界面窗口：用当前内核以 --app 模式打开，浏览器数据放在安装目录的 ui-data 里，与环境分开；窗口全部关闭后服务退出。
+每个安装目录同时只有一个界面：再次打开时把已有窗口提到前面。
 #>
 
 if (-not ('FingerprintBrowser.UiServer' -as [type])) {
@@ -205,6 +206,83 @@ namespace FingerprintBrowser {
             foreach (var hwnd in found) if (PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero)) posted++;
             return posted;
         }
+
+        // ---- 管理界面自己的窗口 ----
+        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+        [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd, int command);
+        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+        [DllImport("shell32.dll")] static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore store);
+        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant value);
+        [StructLayout(LayoutKind.Sequential, Pack = 4)] struct PropertyKey { public Guid Format; public uint Id; }
+        [StructLayout(LayoutKind.Sequential)] struct PropVariant { public ushort Type; ushort r1, r2, r3; public IntPtr Value; IntPtr extra; }
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPropertyStore {
+            [PreserveSig] int GetCount(out uint count);
+            [PreserveSig] int GetAt(uint index, out PropertyKey key);
+            [PreserveSig] int GetValue(ref PropertyKey key, out PropVariant value);
+            [PreserveSig] int SetValue(ref PropertyKey key, ref PropVariant value);
+            [PreserveSig] int Commit();
+        }
+        // System.AppUserModel.*：2 RelaunchCommand、3 RelaunchIconResource、4 RelaunchDisplayNameResource、5 ID
+        static readonly Guid AppUserModel = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+
+        // 一个进程的可见 Chrome 主窗口（Chrome_WidgetWin_1，有标题）；没有返回 IntPtr.Zero
+        public static IntPtr MainWindow(int processId) {
+            IntPtr main = IntPtr.Zero;
+            EnumWindowsProc visit = (hwnd, lParam) => {
+                uint owner;
+                GetWindowThreadProcessId(hwnd, out owner);
+                if (owner != (uint)processId || !IsWindowVisible(hwnd)) return true;
+                var name = new StringBuilder(64);
+                if (GetClassName(hwnd, name, name.Capacity) <= 0 || name.ToString() != "Chrome_WidgetWin_1" || GetWindowTextLength(hwnd) <= 0) return true;
+                main = hwnd;
+                return false;
+            };
+            if (processId > 0) EnumWindows(visit, IntPtr.Zero);
+            GC.KeepAlive(visit);
+            return main;
+        }
+        [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr hwnd);
+
+        public static bool Activate(IntPtr hwnd) {
+            if (IsIconic(hwnd)) ShowWindow(hwnd, 9);   // SW_RESTORE
+            return SetForegroundWindow(hwnd);
+        }
+
+        static string GetText(IPropertyStore store, uint id) {
+            var key = new PropertyKey { Format = AppUserModel, Id = id };
+            PropVariant v;
+            if (store.GetValue(ref key, out v) != 0) return null;
+            try { return v.Type == 31 ? Marshal.PtrToStringUni(v.Value) : null; } finally { PropVariantClear(ref v); }
+        }
+        static void SetText(IPropertyStore store, uint id, string text) {
+            var key = new PropertyKey { Format = AppUserModel, Id = id };
+            var v = new PropVariant { Type = 31, Value = Marshal.StringToCoTaskMemUni(text) };   // VT_LPWSTR
+            try { Marshal.ThrowExceptionForHR(store.SetValue(ref key, ref v)); } finally { PropVariantClear(ref v); }
+        }
+        // 任务栏上的身份：按自己的 AppUserModelID 分组，固定到任务栏后再点时运行 command（而不是内核记下的、带一次性令牌的本机地址）。
+        // 已经是这个身份时什么都不做；返回是否已经设好
+        public static bool SetIdentity(IntPtr hwnd, string appId, string command, string displayName, string icon) {
+            var iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+            IPropertyStore store;
+            if (hwnd == IntPtr.Zero || SHGetPropertyStoreForWindow(hwnd, ref iid, out store) != 0) return false;
+            try {
+                if (GetText(store, 5) == appId && GetText(store, 2) == command) return true;
+                // 重新启动的三项要先于 ID 设置：外壳在 ID 变化时读它们
+                SetText(store, 2, command);
+                SetText(store, 4, displayName);
+                SetText(store, 3, icon);
+                SetText(store, 5, appId);
+                store.Commit();
+                return true;
+            } catch { return false; } finally { Marshal.ReleaseComObject(store); }
+        }
+        public static string GetIdentity(IntPtr hwnd) {
+            var iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+            IPropertyStore store;
+            if (hwnd == IntPtr.Zero || SHGetPropertyStoreForWindow(hwnd, ref iid, out store) != 0) return null;
+            try { return GetText(store, 5); } finally { Marshal.ReleaseComObject(store); }
+        }
     }
 }
 '@
@@ -218,16 +296,17 @@ $UiData = Join-Path $Root 'ui-data'
 $UiSettingsFile = Join-Path $UiData 'settings.json'
 $UiCsp = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; " +
     "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-$UiTypes = @{ '.html' = 'text/html; charset=utf-8'; '.css' = 'text/css; charset=utf-8'; '.js' = 'text/javascript; charset=utf-8' }
+$UiTypes = @{ '.html' = 'text/html; charset=utf-8'; '.css' = 'text/css; charset=utf-8'; '.js' = 'text/javascript; charset=utf-8'
+              '.svg' = 'image/svg+xml'; '.png' = 'image/png' }
 # 只提供这些文件；路径区分大小写。mock-api.js 是给浏览器预览用的模拟数据，这里不提供，界面换成 api.js。
 $UiStatic = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
 $UiStatic['/'] = 'index.html'
-foreach ($f in 'index.html', 'css/tokens.css', 'css/app.css', 'js/theme-boot.js', 'js/icons.js', 'js/rules.js', 'js/api.js',
-               'js/util.js', 'js/app.js', 'js/editor.js', 'js/pages.js', 'js/main.js') {
-    if (-not (Test-Path -LiteralPath (Join-Path $UiDir $f) -PathType Leaf)) { throw "界面文件不完整，缺少 ui\$f；请重新运行 install.ps1。" }
+foreach ($f in 'index.html', 'img/logo.svg', 'img/icon.png', 'css/tokens.css', 'css/app.css', 'js/theme-boot.js', 'js/icons.js',
+               'js/rules.js', 'js/api.js', 'js/util.js', 'js/app.js', 'js/editor.js', 'js/pages.js', 'js/main.js') {
+    if (-not (Test-Path -LiteralPath (Join-Path $UiDir $f) -PathType Leaf)) { throw "界面文件不完整，缺少 ui\$f；请重新运行安装程序。" }
     $UiStatic["/$f"] = $f
 }
-# 列表里的内核（顺序与 fp.ps1 选择内核的顺序相同），只用于显示
+# 列表里的内核（顺序与 fp.ps1 选择内核的顺序相同，第一个是最新内核），只用于显示
 $UiEngines = @(
     [pscustomobject]@{ Id = 'chromium-privacy-150'; Label = '150 隐私内核'; Natural = $true
                        Features = @('Canvas 修复', 'CJK 字体过滤', '自带字体不随机隐藏', '系统界面字体', '语音按语言过滤') }
@@ -256,6 +335,14 @@ $UiExportFormat = 'fingerprint-browser.profiles'
 # 导入文件最多 60 KB、100 个环境（界面按同样的限制挑文件）
 $UiImportMaxChars = 61440
 $UiImportMaxProfiles = 100
+# 「查看新版本」打开的发布页：由系统默认浏览器打开，启动器自己不联网、不自动检查更新
+$UiReleasePage = 'https://github.com/JacksonTai2007/fingerprint-browser-for-claude/releases'
+# 任务栏上的身份；安装器建的快捷方式用同一个 ID（packaging\FingerprintBrowser.iss）
+$UiAppId = 'FingerprintBrowser.Manager'
+$UiTitle = '指纹浏览器'
+# 在本机构建最新内核（New-FpEngineBuild 才编译 C#，点源不花时间）；$UiBuild 是进行中或最近一次的构建
+. (Join-Path $Root 'fp-engine.ps1')
+$UiBuild = $null
 
 # ---------- 校验 ----------
 function New-UiValidation($fields) {
@@ -739,7 +826,7 @@ function Start-UiProfile($Name, $Options) {
     $net = Get-NetworkProxySummary
     if ($check) {
         if (-not (Test-Path -LiteralPath (Join-Path $Root 'check\index.html') -PathType Leaf)) {
-            throw (New-FpError 'NOT_FOUND' '缺少体检页 check\index.html，请重新运行 install.ps1；未启动浏览器。')
+            throw (New-FpError 'NOT_FOUND' '缺少体检页 check\index.html，请重新运行安装程序；未启动浏览器。')
         }
         # 预期值按这次启动的配置和内核算（Get-FpLaunchPlan 只读：不写文件、不连端口、不启动）
         $plan = Get-FpLaunchPlan -Name $dir.Name -Net $net
@@ -1522,6 +1609,7 @@ function Get-UiOverview {
         if ($version) { $engine['version'] = $version }
     }
     return [ordered]@{
+        version     = $FpVersion
         installDir  = $Root
         profilesDir = $ProfilesDir
         machine     = [ordered]@{
@@ -1535,8 +1623,30 @@ function Get-UiOverview {
     }
 }
 
+function Open-UiReleasePage {
+    Start-Process -FilePath $UiReleasePage
+    return [ordered]@{ url = $UiReleasePage }
+}
+
+function Start-UiEngineBuild {
+    # buildEngine：用安装目录里的原版内核在本机构建最新内核（fp-engine.ps1，后台线程，不挡其他请求）。已经在构建时不重复开始；
+    # 进度由界面轮询 listEngines 的 build。不能构建（没有原版内核、版本不对、已经装好）时抛 ENGINE_MISSING / INVALID_CONFIG。
+    if ($UiBuild -and $UiBuild.State -eq 'running') { return Get-UiEngines }
+    $why = Get-FpEngineBuildBlock $Root
+    if ($why) {
+        $code = if (Test-Path -LiteralPath (Join-Path $Root "$($FpEngineIds[0])\chrome.exe") -PathType Leaf) { 'INVALID_CONFIG' } else { 'ENGINE_MISSING' }
+        throw (New-FpError $code $why)
+    }
+    $script:UiBuild = New-FpEngineBuild $Root
+    $script:UiBuild.Start()
+    return Get-UiEngines
+}
+
 function Get-UiEngines {
-    # 每个内核：是否存在、版本、构建清单核对结果（ok / unverified / mismatch，不存在时为 null）、固定到它的环境数
+    # 每个内核：是否存在、版本、构建清单核对结果（ok / unverified / mismatch，不存在时为 null）、固定到它的环境数。
+    # build：在本机构建最新内核的进度；buildBlock：不能在本机构建的原因（能构建，或最新内核已经装好时为 ''）
+    # 构建状态先读：构建在后台线程里，读完目录它才完成的话，会出现“已完成”却没有内核的结果
+    $build = $(if ($UiBuild) { [ordered]@{ state = $UiBuild.State; percent = [int]$UiBuild.Percent; message = [string]$UiBuild.Message } } else { $null })
     $pinned = @{}
     foreach ($d in Get-UiProfileDirs) {
         $cfg = $null
@@ -1559,6 +1669,8 @@ function Get-UiEngines {
     $o = [ordered]@{ engines = [object[]]@($list) }
     $version = Get-FpEngineVersion (Resolve-FpEngine $null).Dir
     if ($version) { $o['version'] = $version }
+    $o['build'] = $build
+    $o['buildBlock'] = $(if ($list[0].exists -or ($build -and $build.state -eq 'running')) { '' } else { [string](Get-FpEngineBuildBlock $Root) })
     return $o
 }
 
@@ -1671,6 +1783,8 @@ $UiMethods = @{
     suggestIdentity    = { param($seed, $excludeName) Get-UiIdentity $seed $excludeName }
     runNetworkCheck    = { ConvertTo-UiNetwork (Get-NetworkProxySummary) }
     listEngines        = { Get-UiEngines }
+    buildEngine        = { Start-UiEngineBuild }
+    openReleasePage    = { Open-UiReleasePage }
     getSettings        = { Get-UiSettings }
     saveSettings       = { param($patch) Save-UiSettings $patch }
 }
@@ -1769,6 +1883,45 @@ function New-UiToken {
     return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 }
 
+function Enter-UiSingleton {
+    # 每个安装目录同时只有一个界面：拿到互斥体就返回它（进程退出时释放）。拿不到说明界面已经开着：把它的窗口提到前面，
+    # 返回 $null。上一个界面正在退出（窗口关了、服务最多两秒后结束；正在安装内核时要等装完）时等它放手。名字用目录的哈希：互斥体名字不能含反斜杠，长度也有限。
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Root.TrimEnd('\').ToLowerInvariant())) } finally { $sha.Dispose() }
+    $mutex = New-Object System.Threading.Mutex $false, ('Local\FingerprintBrowser.Ui.' + [BitConverter]::ToString($digest).Replace('-', ''))
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $mine = $false
+        try { $mine = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $mine = $true }
+        if ($mine) { return $mutex }
+        $script:UiPid = $null
+        if (Test-UiWindow) {
+            $hwnd = [FingerprintBrowser.UiWindows]::MainWindow($script:UiPid)
+            if ($hwnd -ne [IntPtr]::Zero) {
+                [void][FingerprintBrowser.UiWindows]::Activate($hwnd)
+                $mutex.Dispose()
+                return $null
+            }
+        }
+        if ($clock.ElapsedMilliseconds -gt 60000) { throw '上一个管理窗口还没有完全退出（可能正在安装内核）。请过一会儿再打开。' }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+function Set-UiWindowIdentity {
+    # 界面窗口在任务栏上用自己的名称、图标和分组；固定到任务栏后再点，运行的是启动程序。内核自己也会设这几项，所以定期核对
+    $hwnd = [FingerprintBrowser.UiWindows]::MainWindow([int]$script:UiPid)
+    if ($hwnd -eq [IntPtr]::Zero) { return $false }
+    $exe = Join-Path $Root 'FingerprintBrowser.exe'
+    $command = "`"$exe`""
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+        # 从源码安装（install.ps1）没有启动程序：与它建的快捷方式相同
+        $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $command = "`"$exe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$(Join-Path $Root 'fp.ps1')`" -Ui"
+    }
+    return [FingerprintBrowser.UiWindows]::SetIdentity($hwnd, $UiAppId, $command, $UiTitle, "$exe,0")
+}
+
 function Start-UiWindow {
     # 当前内核、独立的 ui-data、--app 窗口。关掉伪装：这只是管理界面，旧内核按种子随机藏字体会让图标消失
     [void][IO.Directory]::CreateDirectory($UiData)
@@ -1799,6 +1952,11 @@ function Test-UiWindow {
     return $false
 }
 
+$UiMutex = $null
+if (-not $NoBrowser) {
+    $UiMutex = Enter-UiSingleton
+    if (-not $UiMutex) { return }
+}
 $UiServer = New-Object FingerprintBrowser.UiServer
 $UiHost = "127.0.0.1:$($UiServer.Port)"
 $UiOrigin = "http://$UiHost"
@@ -1815,14 +1973,21 @@ try {
     }
     Start-UiWindow
     $clock = [Diagnostics.Stopwatch]::StartNew()
+    $named = $false
     while ($true) {
         $req = $UiServer.Next(500)
         if ($req) { Invoke-UiRequest $req }
+        # 窗口一出现就换上自己的任务栏身份，之后每两秒核对一次
+        if (-not $named) { $named = Set-UiWindowIdentity }
         if ($clock.ElapsedMilliseconds -ge 2000) {
             $clock.Restart()
             if (-not (Test-UiWindow)) { break }
+            $named = Set-UiWindowIdentity
         }
     }
+    # 点了安装内核就关窗口：等它装完再退出，不留半成品
+    while ($UiBuild -and $UiBuild.State -eq 'running') { Start-Sleep -Milliseconds 200 }
 } finally {
     $UiServer.Dispose()
+    if ($UiMutex) { try { $UiMutex.ReleaseMutex() } catch {}; $UiMutex.Dispose() }
 }

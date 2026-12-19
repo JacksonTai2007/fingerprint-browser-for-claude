@@ -39,7 +39,8 @@
  *   configError          只在 fingerprint.json 读不了（不是合法 JSON 或不是对象）时出现：读取错误的说明；此时没有配置字段
  *
  * ── Overview（getOverview）──
- *   { installDir, profilesDir,
+ *   { version,                                     启动器的版本号（fp.ps1 $FpVersion）
+ *     installDir, profilesDir,
  *     machine: { cpuThreads, memoryBucket,
  *                uiLanguage,                       Windows 界面语言，例如 'zh-CN'（InstalledUICulture）
  *                gpus: [{ name, pnpDeviceId }] },  本机显卡（Win32_VideoController，只读），读不到时为 []
@@ -66,7 +67,10 @@
  *                                                   'unverified'（旧构建，没有 fp-engine.json）| 'mismatch'（清单与目录不符，拒绝启动）；不存在时为 null。
  *                                                   原版内核（chromium）不是 repair_canvas.py 构建的，本来就没有清单：'unverified'，界面显示“原版内核”
  *                 pinned }],                        固定到这个内核的环境数
- *     version? }                                    当前（自动）内核的版本；按启动器的选择顺序排列
+ *     version?,                                     当前（自动）内核的版本；engines 按启动器的选择顺序排列，第一个是最新内核
+ *     build,                                        在本机构建最新内核（buildEngine）的进度：null（这次运行没有构建过）或
+ *                                                   { state: 'running' | 'done' | 'failed', percent: 0 – 100, message }；message 只在失败时有内容
+ *     buildBlock }                                  现在不能在本机构建最新内核的原因（没有原版内核、版本不对等）；能构建、正在构建或已经装好时为 ''
  * ── Choices（getChoices）──
  *   { timezones: string[],   内核认识的时区（data/timezones.txt，区分大小写）
  *     locales: string[],     自动选出的内核 locales 目录里的语言包名（不含 .pak）
@@ -130,6 +134,10 @@
  *                                      只有异步版本；种子无效时以 FP.ValidationError({ seed }) 拒绝
  *   runNetworkCheck()                → Network
  *   listEngines()                    → Engines
+ *   buildEngine()                    → Engines：用安装目录里的原版内核在本机构建最新内核（fp-engine.ps1；只复制和打补丁，不联网），开始后立即
+ *                                      返回，进度轮询 listEngines().build。正在构建时再调用只返回当前进度；已经装好时拒绝（INVALID_CONFIG），
+ *                                      没有能用的原版内核时拒绝（ENGINE_MISSING）
+ *   openReleasePage()                → { url }：用系统默认浏览器打开发布页。启动器自己不联网、不检查更新
  *   getSettings() / saveSettings(patch) → 界面设置（只存本机）
  *
  * ── 出错方式 ──
@@ -188,6 +196,17 @@
     // 原版内核不是 repair_canvas.py 构建的，没有 fp-engine.json（真实启动器同样报 unverified）
     { id: 'chromium', label: '原版内核（Canvas 伪装禁用）', exists: true, naturalMode: false, version: engineVersion, check: 'unverified', features: [] },
   ];
+  // 在本机构建最新内核：{ started, ms, error }；进度按时间算，跑完才出现目录
+  let build = null;
+  function buildData() {
+    const e = engines[0];
+    if (!build) return null;
+    if (build.error) return { state: 'failed', percent: 60, message: build.error };
+    const percent = Math.floor(((Date.now() - build.started) / build.ms) * 100);
+    if (percent < 100) return { state: 'running', percent: Math.min(99, percent), message: '' };
+    if (!build.done) { build.done = true; Object.assign(e, { exists: true, version: engineVersion, check: 'ok' }); }
+    return { state: 'done', percent: 100, message: '' };
+  }
 
   // 系统代理开着（HTTP / 混合端口，一个地址管所有协议），TUN 也开着，IPv6 走物理网卡没经过 TUN：
   // 系统代理能挡住直连（FP.directRisk 为空），开着系统代理时 IPv6 不需要提醒，所以这里没有网络提醒。
@@ -464,16 +483,21 @@
 
   const autoEngine = () => engines.find((e) => e.exists) || null;
   function overviewData() {
+    buildData();
     const current = autoEngine();
     return {
-      installDir: INSTALL_DIR, profilesDir: PROFILES_DIR, machine: clone(machine),
+      version: '1.0.0', installDir: INSTALL_DIR, profilesDir: PROFILES_DIR, machine: clone(machine),
       engine: current ? { id: current.id, label: current.label, naturalMode: current.naturalMode, version: current.version } : null,
       network: clone(network),
     };
   }
   function enginesData() {
+    const now = buildData();
     const list = engines.map((e) => ({ ...clone(e), pinned: store.filter((s) => s.cfg.engine === e.id).length }));
-    return { engines: list, version: autoEngine()?.version ?? null };
+    const base = engines.find((e) => e.id === 'chromium');
+    const block = engines[0].exists || now?.state === 'running' || base.exists ? ''
+      : '安装目录里没有原版内核（chromium 子目录），不能在本机构建：请运行安装程序，它自带最新内核';
+    return { engines: list, version: autoEngine()?.version ?? null, build: now, buildBlock: block };
   }
 
   // ---- 写入前的字段检查 ----
@@ -605,7 +629,7 @@
     if (!engine || engine.exists === false) {
       throw fail('ENGINE_MISSING', engine ? `固定使用的内核 ${engine.id} 不存在（找不到 ${INSTALL_DIR}\\${engine.id}\\chrome.exe）。不会改用其他内核：请安装这个内核，或把内核改回自动。` : '没有可用的内核。');
     }
-    if (engine.check === 'mismatch') throw fail('ENGINE_MISMATCH', `内核 ${engine.id} 的构建清单 fp-engine.json 与目录不符（id、配方或 chrome.dll 大小不同），已拒绝启动：目录里可能是别的内核，请重新构建。`);
+    if (engine.check === 'mismatch') throw fail('ENGINE_MISMATCH', `内核 ${engine.id} 的构建清单 fp-engine.json 与目录不符（id、配方或 chrome.dll 大小不同），已拒绝启动：可能是安装中断了，或目录里是别的内核。请重新运行安装程序。`);
     if (cfg.fullVersion === 'engine' && cfg.brand === 'Chrome' && !engine.version) {
       throw fail('INVALID_CONFIG', `环境「${name}」的完整版本号设为与内核一致，但读不到内核 ${engine.id} 的版本，已拒绝启动。`);
     }
@@ -887,7 +911,7 @@
       const twin = notes.find((n) => n.kind === 'twin');
       if (twin) warnings.push(`环境「${name}」与「${twin.with}」的文字渲染参数相同，两者含文字的 Canvas 输出会一样。可给其中一个换种子，或改用不同的文字渲染参数。`);
       if (engine.id === 'chromium') {
-        warnings.push(cfg.engine ? '这个环境固定使用原版内核：Canvas 伪装已禁用。' : '尚未安装 Canvas 修复内核：保留原版内核并禁用 Canvas 伪装。请按 README 的修复步骤安装。');
+        warnings.push(cfg.engine ? '这个环境固定使用原版内核：Canvas 伪装已禁用。' : '尚未安装最新内核：这次用原版内核打开，并禁用有缺陷的 Canvas 伪装。请在界面的「内核」页安装最新内核，或重新运行安装程序。');
       }
       const platform = isStr(cfg.platform) ? cfg.platform.toLowerCase() : '';
       if (platform === 'macos' || platform === 'linux') {
@@ -940,6 +964,16 @@
     },
 
     async listEngines() { await wait(200); return enginesData(); },
+    async buildEngine() {
+      await wait(120);
+      const d = enginesData();
+      if (d.build?.state === 'running') return d;
+      if (engines[0].exists) throw fail('INVALID_CONFIG', '最新内核已经装好了');
+      if (d.buildBlock) throw fail('ENGINE_MISSING', d.buildBlock);
+      build = { started: Date.now(), ms: 3200 };
+      return enginesData();
+    },
+    async openReleasePage() { await wait(120); return { url: 'https://github.com/JacksonTai2007/fingerprint-browser-for-claude/releases' }; },
 
     /** 界面设置（只存本机） */
     async getSettings() {
@@ -979,5 +1013,8 @@
     setListening(port, owner = null) { if (owner === false) listening.delete(port); else listening.set(port, owner); return [...listening.keys()]; },
     /** 改内核的 exists / check / version，例如 FP.mock.setEngine('chromium-privacy-150', { check: 'mismatch' }) */
     setEngine(id, patch = {}) { const e = engines.find((x) => x.id === id); if (e) Object.assign(e, patch); return clone(e || null); },
+    /** 没装最新内核的状态（内核页出现「安装」）；failBuild 模拟装到一半失败 */
+    removeNewest() { build = null; return FP.mock.setEngine(engines[0].id, { exists: false, version: null, check: null }); },
+    failBuild(message = '磁盘空间不够') { build = { error: message }; return buildData(); },
   };
 })();
