@@ -1,0 +1,92 @@
+第三方组件与许可证
+THIRD-PARTY NOTICES
+
+指纹浏览器（启动器、界面、安装器、隐私扩展、构建脚本）按 MIT 许可证发布，见 LICENSE.txt。
+安装包里的浏览器内核来自下面的项目，各自保留原许可证。本项目是独立的社区项目，与这些项目的作者、Google、
+Microsoft、Anthropic 均无隶属关系，也没有得到它们的认可或背书。
+
+
+1. fingerprint-chromium 150.0.7871.186（Windows x64）
+
+   来源：https://github.com/adryfish/fingerprint-chromium/releases/tag/150.0.7871.186
+   文件：ungoogled-chromium_150.0.7871.186-1.1_windows_x64.zip
+   SHA-256：4d549c326e51ebbabf562fd365eb5380d9d4a81200da2c60f075c688d9a77e03
+
+   修改说明（安装目录里的 chromium-privacy-150）：只改了 chrome.dll，其余文件与上游发布包相同。改动共 20 处、
+   文件大小不变，内容是 Canvas 读回与文字测量修复、中日韩语言包字体过滤、Windows 自带字体不随机隐藏、系统界面
+   字体名、语音按语言过滤。每处改动的位置和新字节在 data\engine_privacy_150.json，汇编源码和说明在
+   https://github.com/JacksonTai2007/fingerprint-browser-for-claude 的 tools 目录。修改由本项目负责，请不要就
+   修改后的内核向上游作者寻求支持。
+
+   This product contains a modified build of fingerprint-chromium. Only chrome.dll was changed (20 places, same
+   size); every change is listed in data\engine_privacy_150.json. Do not contact the upstream authors about it.
+
+BSD 3-Clause License
+
+Copyright (c) 2015-2023, The ungoogled-chromium Authors
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+2. Chromium
+
+   fingerprint-chromium 基于 ungoogled-chromium 和 Chromium。Chromium 包含的第三方组件（FFmpeg、ANGLE、Skia、V8、
+   ICU 等）及各自的许可证全文，可在浏览器地址栏打开 chrome://credits 查看；对应源码见 https://chromium.googlesource.com 。
+
+Copyright 2015 The Chromium Authors
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+3. Inno Setup
+
+   安装程序用 Inno Setup 制作。Copyright (C) 1997-2026 Jordan Russell. Portions Copyright (C) 2000-2026 Martijn Laan.
+   https://jrsoftware.org/

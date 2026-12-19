@@ -41,12 +41,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# 版本号只写在这里：界面的「关于」、启动程序和安装器都从这一行取（packaging\build.ps1）
+$FpVersion = '1.0.0'
 $Interactive = -not $Name -and -not $Ui
 trap {
     Write-Host "出错：$_" -ForegroundColor Red
     # 图形界面从隐藏的控制台启动：启动失败时弹窗说明，否则什么也看不到
     if ($Ui -and -not $NoBrowser) {
-        try { Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show("$_", '指纹浏览器') } catch {}
+        # 退出码 3：已经弹窗说明过，启动程序 FingerprintBrowser.exe 不再弹第二次
+        try { Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show("$_", '指纹浏览器'); exit 3 } catch {}
     }
     if ($Interactive) { Read-Host '按回车关闭' | Out-Null }
     exit 1
@@ -72,7 +75,8 @@ function New-FpError([string]$Code, [string]$Message) {
 # 只有安装了独立修复内核才启用 Canvas；原版 150 仍保持禁用。
 # 隐私内核额外隐藏系统 UI 字体名、非 --lang 语言的语音、语言包 CJK 字体，不再随机隐藏 Windows 自带字体，
 # 并启用“自然模式”：Canvas / 音频 / ClientRects 不加噪，改用每个环境固定的文字渲染 contrast/gamma 产生真实的渲染差异。
-# 没有固定内核（engine 字段）的环境按下面的顺序自动选择（与以前相同）。
+# 没有固定内核（engine 字段）的环境按下面的顺序自动选择（与以前相同）：第一个就是最新内核，安装程序自带它；
+# 从源码安装时 install.ps1 用原版内核在本机构建（fp-engine.ps1）。
 # Recipe：构建清单 fp-engine.json 里应有的配方（tools\repair_canvas.py），原版内核没有清单。
 $FpEngineTable = @(
     [pscustomobject]@{ Id = 'chromium-privacy-150'; NaturalMode = $true; CanvasRepaired = $true; BaseSpoofing = ''; Recipe = 'privacy'
@@ -162,17 +166,17 @@ $CanvasRepaired  = $AutoEngine.CanvasRepaired
 $NaturalMode     = $AutoEngine.NaturalMode
 $EngineLabel     = $AutoEngine.Label
 
-if (-not (Test-Path -LiteralPath $Chrome)) { throw "找不到 $Chrome" }
+if (-not (Test-Path -LiteralPath $Chrome)) { throw "没有找到可用的内核（$Root 下没有 $($FpEngineIds -join '、') 中的任何一个）。请重新运行安装程序。" }
 foreach ($file in @('manifest.json', 'rules.json')) {
     if (-not (Test-Path -LiteralPath (Join-Path $PrivacyExtension $file))) {
-        throw "缺少内置防护文件 $file，请重新运行 install.ps1；未启动浏览器。"
+        throw "缺少内置防护文件 $file，请重新运行安装程序；未启动浏览器。"
     }
 }
-# 时区名单（install.ps1 一起安装）：缺了就无法校验时区。显卡档案 data\gpu_profiles_150.json 只用来给自检页算 WebGL 预期值，
+# 时区名单（随安装程序一起安装）：缺了就无法校验时区。显卡档案 data\gpu_profiles_150.json 只用来给自检页算 WebGL 预期值，
 # 缺了或读不了时照常启动，只提醒（见 Get-FpGpuProfile）。
 foreach ($file in @('timezones.txt')) {
     if (-not (Test-Path -LiteralPath (Join-Path $DataDir $file) -PathType Leaf)) {
-        throw "缺少数据文件 data\$file，请重新运行 install.ps1；未启动浏览器。"
+        throw "缺少数据文件 data\$file，请重新运行安装程序；未启动浏览器。"
     }
 }
 New-Item -ItemType Directory -Path $ProfilesDir -Force | Out-Null
@@ -930,7 +934,7 @@ function Get-FpLaunchPlan {
     if ($tzError) { throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的$tzError。") }
     $engine = Resolve-FpEngine $cfg
     if ((Get-FpEngineCheck $engine) -eq 'mismatch') {
-        throw (New-FpError 'ENGINE_MISMATCH' "内核 $($engine.Id) 的构建清单 fp-engine.json 与目录不符（id、配方或 chrome.dll 大小不同），已拒绝启动：目录里可能是别的内核，请重新构建。")
+        throw (New-FpError 'ENGINE_MISMATCH' "内核 $($engine.Id) 的构建清单 fp-engine.json 与目录不符（id、配方或 chrome.dll 大小不同），已拒绝启动：可能是安装中断了，或目录里是别的内核。请重新运行安装程序。")
     }
     $langError = Test-FpLang $cfg.lang $engine.Dir
     if ($langError) { throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的$langError。") }
@@ -1012,7 +1016,7 @@ function Get-FpLaunchPlan {
 
     if (-not $engine.CanvasRepaired) {
         $warnings.Add($(if ($cfg.engine) { '这个环境固定使用原版内核：Canvas 伪装已禁用。' }
-                        else { '尚未安装 Canvas 修复内核：保留原版内核并禁用 Canvas 伪装。请按 README 的修复步骤安装。' }))
+                        else { '尚未安装最新内核：这次用原版内核打开，并禁用有缺陷的 Canvas 伪装。请在界面的「内核」页安装最新内核，或重新运行安装程序。' }))
     }
     # 本机代理环境不出系统代理 / TUN 提醒：它不走系统代理
     foreach ($warn in (Get-ConsistencyWarnings $cfg $(if ($localProxy) { $null } else { $Net }))) {
@@ -1035,7 +1039,7 @@ function Get-FpLaunchPlan {
         $gpuProfile = Get-FpGpuProfile $cfg.seed $cfg.platform
         if ($gpuProfile) { $webgl = [ordered]@{ vendor = $gpuProfile.vendor; renderer = $gpuProfile.renderer } }
         elseif ($cfg.platform -ne 'linux') {
-            $warnings.Add('显卡档案 data\gpu_profiles_150.json 缺失或读不了：照常启动，但体检页不比对 WebGL 档案。请重新运行 install.ps1。')
+            $warnings.Add('显卡档案 data\gpu_profiles_150.json 缺失或读不了：照常启动，但体检页不比对 WebGL 档案。请重新运行安装程序。')
         }
     }
     $expected = [ordered]@{

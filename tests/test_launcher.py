@@ -837,12 +837,15 @@ def main():
         # The actual installer, testing both -NoShortcut and Unicode shortcut path (without touching real Desktop).
         # data\ (time zones, GPU profiles), check\ (offline check page) and ui\ must come from install.ps1 itself:
         # remove the copies the earlier steps used, so the first run has to install them.
-        installed = ['fp.ps1', 'fp-ui.ps1', 'extensions/claude-privacy/manifest.json', 'extensions/claude-privacy/rules.json',
-                     'data/timezones.txt', 'data/gpu_profiles_150.json',
+        installed = ['fp.ps1', 'fp-ui.ps1', 'fp-engine.ps1', 'extensions/claude-privacy/manifest.json', 'extensions/claude-privacy/rules.json',
+                     'data/timezones.txt', 'data/gpu_profiles_150.json', 'data/engine_privacy_150.json',
                      'check/index.html', 'check/check.js', 'check/check.css',
-                     'ui/index.html', 'ui/css/tokens.css', 'ui/css/app.css', 'ui/js/theme-boot.js', 'ui/js/icons.js',
-                     'ui/js/rules.js', 'ui/js/api.js', 'ui/js/util.js', 'ui/js/app.js', 'ui/js/editor.js', 'ui/js/pages.js',
-                     'ui/js/main.js']
+                     'ui/index.html', 'ui/img/logo.svg', 'ui/img/icon.png', 'ui/css/tokens.css', 'ui/css/app.css', 'ui/js/theme-boot.js',
+                     'ui/js/icons.js', 'ui/js/rules.js', 'ui/js/api.js', 'ui/js/util.js', 'ui/js/app.js', 'ui/js/editor.js',
+                     'ui/js/pages.js', 'ui/js/main.js', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt']
+        listed = [line.strip() for line in (SOURCE / 'packaging/app-files.txt').read_text('utf-8').splitlines()
+                  if line.strip() and not line.startswith('#')]
+        assert listed == installed, sorted(set(listed) ^ set(installed))
         for folder in ('data', 'check', 'ui'):
             shutil.rmtree(root / folder, ignore_errors=True)
         profile_files = {p: p.read_bytes() for p in (root / 'profiles').rglob('*') if p.is_file()}
@@ -858,6 +861,9 @@ def main():
             for file in installed:
                 assert (root / file).is_file() and (root / file).read_bytes() == (SOURCE / file).read_bytes(), file
             assert not (root / 'ui/js/mock-api.js').exists(), 'the preview-only mock data layer was installed'
+            # Everything the interface loads is installed (mock-api.js is replaced by api.js when the service sends the page)
+            refs = [r for r in re.findall(r'(?:src|href)="([^"]+)"', (root / 'ui/index.html').read_text('utf-8')) if r != 'js/mock-api.js']
+            assert len(refs) == 12 and all((root / 'ui' / ref).is_file() for ref in refs), refs
             # The check page only loads files next to it and ../ui/css/tokens.css, all of which are installed.
             page = (root / 'check/index.html').read_text('utf-8')
             refs = [r for r in re.findall(r'(?:src|href)="([^"]+)"', page) if not r.startswith('data:')]

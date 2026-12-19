@@ -1,0 +1,32 @@
+# 安装目录里属于程序本身的文件（相对仓库根目录，一行一个）。install.ps1 和安装包（packaging\build.ps1）都按这份清单复制，
+# 重复安装时只覆盖这些文件；profiles、ui-data 和内核目录从不在里面。
+# 不列入：ui/js/mock-api.js（只供浏览器预览）、tools、tests、packaging。
+fp.ps1
+fp-ui.ps1
+fp-engine.ps1
+extensions/claude-privacy/manifest.json
+extensions/claude-privacy/rules.json
+# 内核认识的时区、按种子的显卡档案、最新内核的补丁（fp-engine.ps1 在本机构建时用）
+data/timezones.txt
+data/gpu_profiles_150.json
+data/engine_privacy_150.json
+# 离线体检页（界面「体检」用 file:// 打开，样式引用 ui/css/tokens.css）
+check/index.html
+check/check.js
+check/check.css
+ui/index.html
+ui/img/logo.svg
+ui/img/icon.png
+ui/css/tokens.css
+ui/css/app.css
+ui/js/theme-boot.js
+ui/js/icons.js
+ui/js/rules.js
+ui/js/api.js
+ui/js/util.js
+ui/js/app.js
+ui/js/editor.js
+ui/js/pages.js
+ui/js/main.js
+LICENSE.txt
+THIRD-PARTY-NOTICES.txt

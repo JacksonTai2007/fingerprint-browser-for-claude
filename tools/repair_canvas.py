@@ -25,6 +25,10 @@ Requires pefile and keystone-engine. Never changes the source engine or profiles
 （schema、id = 目录名、recipe、sourceVersion、chromeDllSize、builtAt）并回读核对，全部通过后才改名成目标目录，
 所以目标目录一出现就带着清单。以前被强行中断的构建留下的 <目标>.partial-* 只在开始构建时列出（可以删除），不自动删除。
 启动器选用补丁内核时核对清单的 id、配方和 chrome.dll 大小，对不上就拒绝启动；没有清单的旧构建照常启动（显示“未验证”）。
+
+--export-patch <文件> 不构建内核，只把默认配方（privacy）的改动写成 data/engine_privacy_150.json：chrome.dll 里每处改动的
+文件偏移和新字节，加上原文件与结果文件的大小和 SHA-256。安装脚本和界面的「安装最新内核」用它在本机构建（fp-engine.ps1，
+不需要 Python）；改了任何补丁后要重新导出，tests/test_engine_build.py 会核对两边逐字节一致。
 """
 import hashlib
 import argparse
@@ -280,15 +284,39 @@ def write_engine(source, destination, data, changes, recipe, version):
     return manifest
 
 
+def export_patch(path, original, patched, changes, recipe, version):
+    """把 chrome.dll 的改动写成补丁文件（schema 1）：改动按偏移排序、互不重叠，连同两边的大小和 SHA-256。
+    fp-engine.ps1 按它在本机构建，构建前后都核对 SHA-256，所以不另存改动前的字节。"""
+    if recipe != 'privacy':
+        raise ValueError(f'Only the default recipe can be exported, not {recipe}')
+    original, patched = bytes(original), bytes(patched)
+    spans = sorted((offset, bytes(blob)) for offset, blob in changes)
+    rebuilt = bytearray(original)
+    for offset, blob in spans:
+        rebuilt[offset:offset + len(blob)] = blob
+    if bytes(rebuilt) != patched:
+        raise ValueError('The exported changes do not reproduce the patched chrome.dll')
+    patch = {'schema': 1, 'id': 'chromium-privacy-150', 'recipe': recipe, 'sourceVersion': version,
+             'chromeDllSize': len(original), 'sourceSha256': hashlib.sha256(original).hexdigest(),
+             'resultSha256': hashlib.sha256(patched).hexdigest(),
+             'changes': [{'offset': offset, 'bytes': blob.hex()} for offset, blob in spans]}
+    Path(path).write_text(json.dumps(patch, ensure_ascii=False, indent=1) + '\n', encoding='utf-8', newline='\n')
+    return patch
+
+
 def build(source, destination, include_cjk_font_filter=True, include_system_font_names=True,
           include_voice_filter=True, include_core_cjk_allowlist=True, include_core_font_exception=True,
-          check_only=False):
+          check_only=False, export=None):
     source = source.resolve(strict=True)
-    destination = destination.resolve()
-    if destination == source or destination.is_relative_to(source):
-        raise ValueError('Destination must be outside the original engine directory')
-    if destination.exists() and not check_only:
-        raise FileExistsError(f'Refusing to overwrite {destination}')
+    if destination is None:
+        if not (check_only or export):
+            raise ValueError('A destination is required to build an engine')
+    else:
+        destination = destination.resolve()
+        if destination == source or destination.is_relative_to(source):
+            raise ValueError('Destination must be outside the original engine directory')
+        if destination.exists() and not (check_only or export):
+            raise FileExistsError(f'Refusing to overwrite {destination}')
     if not (source / 'chrome.exe').is_file():
         raise FileNotFoundError(source / 'chrome.exe')
     spec = json.loads((HERE / 'canvas_150_patch.json').read_text('utf-8'))
@@ -351,15 +379,20 @@ def build(source, destination, include_cjk_font_filter=True, include_system_font
             raise ValueError(f'Overlapping patches: {a_label} {a_lo:#x}-{a_hi:#x} and {b_label} {b_lo:#x}-{b_hi:#x}')
     changes = [(pe.get_offset_from_rva(rva), blob) for rva, blob, _ in patches]
     pe.close()
+    original = bytes(data) if export else None
     for offset, blob in changes:
         data[offset:offset + len(blob)] = blob
     if check_only:
         print(f'Check passed for {spec["version"]} ({", ".join(features)}); nothing was written.')
         return bytes(data)
-    # Validate everything before creating output; the original engine is only read.
-    # 原子构建：临时目录里写完 chrome.dll 和 fp-engine.json 并回读核对后才改名成目标目录。
     recipe = recipe_name(include_cjk_font_filter, include_system_font_names, include_voice_filter,
                          include_core_cjk_allowlist, include_core_font_exception)
+    if export:
+        patch = export_patch(export, original, data, changes, recipe, actual)
+        print(f'Exported {len(patch["changes"])} changes for {actual} ({", ".join(features)}): {export}')
+        return bytes(data)
+    # Validate everything before creating output; the original engine is only read.
+    # 原子构建：临时目录里写完 chrome.dll 和 fp-engine.json 并回读核对后才改名成目标目录。
     write_engine(source, destination, data, changes, recipe, actual)
     print(f'Built independent {spec["version"]} engine ({", ".join(features)}): {destination}')
     print(f'构建清单：{destination / "fp-engine.json"}（配方 {recipe}）')
@@ -371,7 +404,7 @@ def build(source, destination, include_cjk_font_filter=True, include_system_font
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--source', type=Path, required=True)
-    parser.add_argument('--destination', type=Path, required=True)
+    parser.add_argument('--destination', type=Path, help='New engine directory (not needed with --check-only or --export-patch)')
     parser.add_argument('--no-cjk-font-filter', action='store_true',
                         help='Do not hide CJK font families (a Canvas-only engine also needs --no-core-font-exception '
                              '--no-system-font-names --no-voice-filter)')
@@ -385,9 +418,15 @@ if __name__ == '__main__':
                         help='Keep every installed speech voice visible to pages')
     parser.add_argument('--check-only', action='store_true',
                         help='Run every check and assemble the patches without creating the destination')
+    parser.add_argument('--export-patch', type=Path, metavar='FILE',
+                        help='Write the default recipe as a patch file for fp-engine.ps1 (data/engine_privacy_150.json) '
+                             'instead of building')
     args = parser.parse_args()
+    if not (args.destination or args.check_only or args.export_patch):
+        parser.error('--destination is required unless --check-only or --export-patch is given')
     build(args.source, args.destination, include_cjk_font_filter=not args.no_cjk_font_filter,
           include_system_font_names=not args.no_system_font_names,
           include_voice_filter=not args.no_voice_filter,
           include_core_cjk_allowlist=not args.no_core_cjk_allowlist,
-          include_core_font_exception=not args.no_core_font_exception, check_only=args.check_only)
+          include_core_font_exception=not args.no_core_font_exception, check_only=args.check_only,
+          export=args.export_patch)

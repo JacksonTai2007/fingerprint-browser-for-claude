@@ -1,27 +1,32 @@
-﻿[CmdletBinding()]
+﻿<#
+从源码安装或原位更新（一般用户请用 Releases 里的安装程序，它自带最新内核）。
+
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D:\fingerprint-chromium'
+
+只复制 packaging\app-files.txt 列出的程序文件；不碰 profiles、ui-data 和已有内核。安装目录里有原版内核（chromium 子目录，
+fingerprint-chromium 150.0.7871.186 的 Windows ZIP 解压而来）而没有最新内核时，用它在本机构建一份（fp-engine.ps1，约 430 MB，
+不联网、不需要 Python）：没有固定内核的环境下次打开时会换用最新内核，指纹变化一次。-NoEngine 跳过这一步。
+#>
+[CmdletBinding()]
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'FingerprintBrowserForClaude'),
     [string]$ShortcutPath = '',
-    [switch]$NoShortcut
+    [switch]$NoShortcut,
+    [switch]$NoEngine
 )
 
 $ErrorActionPreference = 'Stop'
 $target = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 $source = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\')
 if ($target -eq $source) { throw '安装目录不能是源码目录。' }
-if (-not (Test-Path -LiteralPath (Join-Path $target 'chromium\chrome.exe'))) {
-    throw '请先将 fingerprint-chromium Windows ZIP 解压到安装目录的 chromium 子目录，使 chromium\chrome.exe 存在；已有安装直接指定原目录。详见 README.md。'
+$engines = @('chromium-privacy-150', 'chromium-canvas-font-fixed-150', 'chromium-canvas-fixed-150', 'chromium')
+if (@($engines | Where-Object { Test-Path -LiteralPath (Join-Path $target "$_\chrome.exe") -PathType Leaf }).Count -eq 0) {
+    throw '安装目录里没有内核。请改用 Releases 里的安装程序（自带最新内核）；或先把 fingerprint-chromium 150.0.7871.186 的 Windows ZIP 解压到安装目录的 chromium 子目录，使 chromium\chrome.exe 存在。详见 README.md。'
 }
 
-# 只安装此白名单。绝不复制或覆盖 profiles、浏览器内核、Cookie 或旧扩展。
-# 图形界面：fp-ui.ps1 和 ui\ 里的页面（ui\js\mock-api.js 只供浏览器预览，不安装）。
-# data\：内核认识的时区名单和按种子的显卡档案（启动器校验时区、算 WebGL 档案用）。
-# check\：离线体检页（界面「体检」用 file:// 打开，样式引用 ui\css\tokens.css）。
-$files = @('fp.ps1', 'fp-ui.ps1', 'extensions\claude-privacy\manifest.json', 'extensions\claude-privacy\rules.json',
-    'data\timezones.txt', 'data\gpu_profiles_150.json',
-    'check\index.html', 'check\check.js', 'check\check.css',
-    'ui\index.html', 'ui\css\tokens.css', 'ui\css\app.css', 'ui\js\theme-boot.js', 'ui\js\icons.js', 'ui\js\rules.js',
-    'ui\js\api.js', 'ui\js\util.js', 'ui\js\app.js', 'ui\js\editor.js', 'ui\js\pages.js', 'ui\js\main.js')
+# 只安装清单里的文件。绝不复制或覆盖 profiles、浏览器内核、Cookie 或旧扩展。
+$files = [string[]]@([IO.File]::ReadAllLines((Join-Path $source 'packaging\app-files.txt'), [Text.Encoding]::UTF8) |
+    ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') } | ForEach-Object { $_.Replace('/', '\') })
 foreach ($file in $files) {
     if (-not (Test-Path -LiteralPath (Join-Path $source $file) -PathType Leaf)) {
         throw "源码不完整，缺少 $file；未开始安装。"
@@ -31,6 +36,25 @@ foreach ($file in $files) {
     $destination = Join-Path $target $file
     New-Item -ItemType Directory -Path (Split-Path $destination) -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $source $file) -Destination $destination -Force
+}
+
+# 最新内核：已经装好就不动；没装而安装目录里有原版内核时在本机构建。构建失败不影响启动器（会用已有的内核），只说明原因
+$newest = Join-Path $target "$($engines[0])\chrome.exe"
+$engineNote = '最新内核已经装好。'
+if (-not (Test-Path -LiteralPath $newest -PathType Leaf)) {
+    if ($NoEngine) { $engineNote = '没有安装最新内核（-NoEngine）：可以在界面的「内核」页安装。' }
+    else {
+        . (Join-Path $target 'fp-engine.ps1')
+        $why = Get-FpEngineBuildBlock $target
+        if (-not $why) {
+            Write-Host '正在用原版内核在本机构建最新内核（约 430 MB，不联网）…'
+            $build = New-FpEngineBuild $target
+            $build.Run()
+            if ($build.State -ne 'done') { $why = $build.Message }
+        }
+        $engineNote = if ($why) { "没有装上最新内核：$why" } else { '已装好最新内核：没有固定内核的环境下次打开时会换用它，指纹变化一次。' }
+        if ($why) { Write-Warning $engineNote }
+    }
 }
 
 if (-not $NoShortcut) {
@@ -100,9 +124,10 @@ namespace FingerprintBrowser {
     $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     # 快捷方式打开图形界面；控制台隐藏，出错时 fp.ps1 会弹窗说明。命令行菜单仍可直接运行 fp.ps1。
     $arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $target 'fp.ps1') + '" -Ui'
-    $iconPath = Join-Path $target 'chromium\chrome.exe'
+    $iconPath = @($engines | ForEach-Object { Join-Path $target "$_\chrome.exe" } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })[0]
     [FingerprintBrowser.ShellLinkHelper]::EnsureShortcut($lnkTarget, $exe, $arguments, $target, '指纹浏览器 for Claude', $iconPath, 0)
 }
 
 Write-Host "已安装：$target。已有环境未改动；网络跟随系统代理 / TUN。桌面快捷方式打开图形界面，命令行菜单仍可直接运行 fp.ps1。"
+Write-Host $engineNote
 Write-Host '不会关闭或重启浏览器。正在运行的环境请在方便时正常关闭，再从原桌面入口启动生效。'

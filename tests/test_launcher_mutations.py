@@ -1,6 +1,6 @@
 """Mutation check for tests/test_launcher.py: each deliberately broken copy of fp.ps1 must make it fail.
 
-Copies fp.ps1, fp-ui.ps1, install.ps1, data/, check/, tools/, ui/, extensions/ and tests/ into a temporary directory per mutant,
+Copies the launcher, install.ps1, data/, check/, tools/, ui/, packaging/, extensions/ and tests/ into a temporary directory per mutant,
 applies one edit, and runs the launcher test there. No real browser or user profile is used.
 未改动的副本先跑一遍且必须通过：否则环境问题会让每个变异都算“被杀死”，结果没有意义。
 
@@ -96,10 +96,10 @@ def run_copy(edit=None):
     """在临时副本里跑 tests/test_launcher.py；edit = (原文, 替换) 只改 fp.ps1 的一处。"""
     with tempfile.TemporaryDirectory(prefix='fp-mutant-') as tmp:
         root = Path(tmp)
-        for item in ('fp.ps1', 'fp-ui.ps1', 'install.ps1'):
+        for item in ('fp.ps1', 'fp-ui.ps1', 'fp-engine.ps1', 'install.ps1', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt'):
             if (REPO / item).exists():
                 shutil.copy2(REPO / item, root / item)
-        for folder in ('ui', 'data', 'check', 'tools'):
+        for folder in ('ui', 'data', 'check', 'tools', 'packaging'):
             if (REPO / folder).exists():
                 shutil.copytree(REPO / folder, root / folder, ignore=shutil.ignore_patterns('__pycache__'))
         shutil.copytree(REPO / 'extensions', root / 'extensions', ignore=shutil.ignore_patterns('_metadata'))
