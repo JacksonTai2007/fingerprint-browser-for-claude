@@ -1,6 +1,8 @@
 # 指纹浏览器 for Claude
 
-Windows 上的多环境指纹浏览器启动器与内置隐私扩展。使用 [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 内核，选择环境即可启动，不需要为每个环境安装扩展。有 Windows 11 风格的图形界面，也保留命令行菜单。
+Windows 上的多环境指纹浏览器：每个环境有独立的指纹、登录状态和浏览器数据。使用修改过的 [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 150 内核，内置隐私扩展，有 Windows 11 风格的管理界面，也保留命令行菜单。
+
+**下载：[Releases](https://github.com/JacksonTai2007/fingerprint-browser-for-claude/releases/latest)** 里的 `FingerprintBrowser-<版本>-x64-Setup.exe`。自带最新内核，离线安装，不需要管理员权限。更新内容见 [CHANGELOG.md](CHANGELOG.md)。
 
 独立社区项目，与 Anthropic / Claude 无隶属关系。**减少部分采集与泄露，不保证匿名、无法定位、账号安全或规避检测成功。**
 
@@ -36,41 +38,69 @@ Windows 上的多环境指纹浏览器启动器与内置隐私扩展。使用 [f
 
 ## 安装 / 升级
 
-需要 Windows PowerShell 5.1 和已有 fingerprint-chromium Windows 内核。
+需要 Windows 10 1809 或更新版本、64 位。Windows PowerShell 5.1 和 .NET Framework 4 都是系统自带的。
 
-### 已有安装：原位更新，保留全部环境
+### 用安装程序（推荐）
 
-下载或克隆本仓库，在仓库目录执行：
+1. 从 [Releases](https://github.com/JacksonTai2007/fingerprint-browser-for-claude/releases/latest) 下载 `FingerprintBrowser-<版本>-x64-Setup.exe` 并运行，按提示完成。
+2. 从开始菜单或桌面打开「指纹浏览器」，点「新建」创建环境。新环境默认 `en-US`、`America/New_York`、最新内核、本机真实显卡。
+
+- **自带最新内核**（`chromium-privacy-150`，150.0.7871.186），安装时不联网。它就是默认内核：新环境和没有固定内核的环境都用它。
+- **原位升级**：再次运行新版安装程序即可，会自动找到原来的目录；以前用 `install.ps1` 装的也能认出来（按桌面快捷方式）。只覆盖程序文件，环境、登录状态、界面设置和旧内核都保留。升级前会关闭管理窗口，正在运行的环境不受影响；内核没有变化时不重装内核。
+- **环境数据放在安装目录里**（`profiles`、`ui-data`），所以安装目录必须是当前用户能写的位置，默认是 `%LOCALAPPDATA%\Programs\FingerprintBrowser`，不能装在 Program Files、网络位置或磁盘根目录。
+- **卸载**：Windows「设置 > 应用」里卸载。会问是否保留环境数据，默认保留；以后装回同一个文件夹就能接着用。
+- **没有代码签名**：SmartScreen 可能提示“未知发布者”，点「更多信息 > 仍要运行」。请只从本仓库的 Releases 下载，并核对校验和：
+
+```powershell
+Get-FileHash .\FingerprintBrowser-1.0.0-x64-Setup.exe -Algorithm SHA256
+```
+
+结果要与 Releases 里 `SHA256SUMS.txt` 的值相同。
+
+### 批量部署（静默安装）
+
+安装程序用 Inno Setup 制作，部署工具可以按标准参数静默安装。它按用户安装，要用使用者自己的账户运行，不要用 SYSTEM 账户。
+
+```powershell
+.\FingerprintBrowser-1.0.0-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:\Apps\FingerprintBrowser" /MERGETASKS="!desktopicon" /LOG="D:\setup.log"
+```
+
+| 参数 / 退出码 | 说明 |
+| --- | --- |
+| `/DIR="…"` | 安装目录；省略时用原来的目录，没有装过时用默认目录 |
+| `/MERGETASKS="!desktopicon"` | 不建桌面快捷方式 |
+| `/LOG="…"` | 写安装日志 |
+| 退出码 `0` | 成功 |
+| 退出码 `1` | 安装没有开始：安装目录不能用（网络位置、相对路径、磁盘根目录、没有写权限等）、已经装了更新的版本，或系统不符合要求 |
+| 退出码 `5` | 复制文件时出错（例如磁盘满、文件被其他程序占用）。先装内核、后装程序文件，所以多半停在内核上，原来的版本还能用；解决原因后重新运行安装程序 |
+| 退出码 `7` | 没有改动任何文件：有环境正在使用要更新的内核，关闭它们的浏览器窗口后重试 |
+
+静默安装会自动关闭管理窗口，不会关闭环境的浏览器窗口。静默卸载运行安装目录的 `unins000.exe /VERYSILENT /SUPPRESSMSGBOXES`，保留环境数据；加 `/DELETEDATA=1` 连环境数据一起删除，无法恢复。
+
+### 从源码安装
+
+已经有安装目录和内核时，也可以在仓库目录执行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D:\fingerprint-chromium'
 ```
 
-将路径换成自己的原安装目录。安装器只复制启动器、图形界面文件（`fp-ui.ps1` 和 `ui\`）、数据文件（`data\` 里的时区名单和显卡档案）、离线体检页（`check\`）及两个扩展文件；**不覆盖 `profiles`，不替换内核，不迁移 Cookie，不关闭或重启应用。** 桌面「指纹浏览器」入口改为打开图形界面；命令行菜单仍可在安装目录直接运行 `fp.ps1`。若不需要创建/调整快捷方式，加 `-NoShortcut`。
+`install.ps1` 只复制 `packaging\app-files.txt` 列出的程序文件，不碰 `profiles`、`ui-data` 和已有内核。安装目录里有原版内核（`chromium` 子目录，来自[上游](https://github.com/adryfish/fingerprint-chromium/releases/tag/150.0.7871.186)的 Windows ZIP）而没有最新内核时，会在本机构建一份（约 430 MB，不联网、不需要 Python）；`-NoEngine` 跳过这一步，`-NoShortcut` 不建桌面快捷方式。
 
 正在运行的环境继续使用原进程参数。方便时手动正常关闭该环境，再通过原入口启动；已打开的进程不会被悄悄改成新设置。升级后已有环境会遇到的变化见下文“已有环境会遇到的变化”。
 
-### 新安装
-
-1. 从 [上游 Releases](https://github.com/adryfish/fingerprint-chromium/releases) 下载 Windows ZIP。
-2. 解压到目标安装目录的 `chromium` 子目录，确保存在 `<安装目录>\chromium\chrome.exe`。
-3. 执行上述安装命令，指定目标目录。
-4. 打开桌面「指纹浏览器」，点「新建」创建环境（命令行菜单里输入 `N`）。网络不再询问代理；语言、时区仍由你设置，新环境沿用原启动器的默认值 `en-US`、`America/New_York`。
-
-不要直接双击 `chromium\chrome.exe`：直接启动内核不会经过本项目的环境选择与保护配置。
+不要直接双击内核目录里的 `chrome.exe`：直接启动内核不会经过本项目的环境选择与保护配置。
 
 ```powershell
-# 也可从安装目录按名称启动
+# 命令行：从安装目录按名称启动，不带参数时是文字菜单
 .\fp.ps1 -Name 'Account A' -Url https://claude.ai/
-# 图形界面（桌面入口就是这一条）
-.\fp.ps1 -Ui
 ```
 
 ## 图形界面
 
-`fp.ps1 -Ui` 打开 Windows 11 风格的管理界面：环境列表（单击选中，Ctrl / Shift 多选，双击或 Enter 打开，F2 编辑，右键菜单）、右侧详细信息窗格、新建与编辑表单、隐私防护、网络检查、内核和设置页。所有校验、按种子生成的参数、启动参数和提醒都走 `fp.ps1` 的同一套代码，与命令行一致。
+「指纹浏览器」快捷方式（启动程序 `FingerprintBrowser.exe`，等同 `fp.ps1 -Ui`）打开 Windows 11 风格的管理界面：环境列表（单击选中，Ctrl / Shift 多选，双击或 Enter 打开，F2 编辑，右键菜单）、右侧详细信息窗格、新建与编辑表单、隐私防护、网络检查、内核和设置页。所有校验、按种子生成的参数、启动参数和提醒都走 `fp.ps1` 的同一套代码，与命令行一致。
 
-- **窗口**：用当前内核以 `--app` 模式打开，浏览器数据放在安装目录的 `ui-data` 里，与环境分开；这个窗口带 `--disable-spoofing=font,canvas,audio,clientrects,gpu`（旧内核按种子随机藏字体，会让界面图标消失）、不加载扩展；它只连本机，其他网址都交给一个不存在的代理（`127.0.0.1:9`），直接失败，不会绕过系统代理直连。窗口全部关闭后，界面服务自动退出。界面设置保存在 `ui-data\settings.json`。
+- **窗口**：用当前内核以 `--app` 模式打开，浏览器数据放在安装目录的 `ui-data` 里，与环境分开；这个窗口带 `--disable-spoofing=font,canvas,audio,clientrects,gpu`（旧内核按种子随机藏字体，会让界面图标消失）、不加载扩展；它只连本机，其他网址都交给一个不存在的代理（`127.0.0.1:9`），直接失败，不会绕过系统代理直连。窗口全部关闭后，界面服务自动退出。界面设置保存在 `ui-data\settings.json`。每个安装目录同时只有一个界面：再次打开时把已有窗口提到前面。窗口在任务栏上用自己的图标和分组，固定到任务栏后再点，运行的是启动程序。
 - **本机服务**（`fp-ui.ps1`）：只监听 `127.0.0.1` 的随机端口（局域网连不上，不需要管理员权限）；每次启动生成 32 字节随机令牌，只放在界面地址的 `#` 片段里交给界面。接口只接受同源、带令牌、`Content-Type: application/json` 的 POST，Host / Origin 必须正好是本服务的地址（挡住 DNS 重绑定和其他网页的请求），从不返回 CORS 允许头；静态文件只提供 `ui\` 里白名单上的文件。所有输入在服务端按启动器的规则重新校验，不信任界面；数字字段（CPU、contrast、gamma、内存）不接受 `NaN` 和 `Infinity`。手改 `fingerprint.json` 写了裸 `NaN` / `Infinity` 时，界面把这个值显示为空（启动器同样当作无效值），这样的环境导出会被拒绝；服务返回的成功响应万一解析不了，界面报错（BAD_RESPONSE），不会把列表显示成空。
 - **与命令行的区别**：界面只打开已有环境（命令行遇到不存在的名称会新建）；环境名另外不能以空格开头或结尾、不能以点结尾、不能用 `CON` / `NUL` 等 Windows 保留名，也不能含：不可见字符（控制字符、零宽和方向控制字符、组合字形连接符 U+034F、变体选择符 U+FE00–FE0F、韩文填充符、标签字符等 Unicode 的 Default_Ignorable 字符，补充平面上的也算）、U+0020 以外的空格（全角空格、不换行空格等）、私用区和字符表里没有的字符；还必须是规范化（NFC）的写法，否则提示“名称含未规范化的组合字符”。新建、改名、导入都按码点检查，界面与服务端同一规则；带变体选择符的表情（如 ❤️）因此也不能用。服务端用的是 .NET Framework 较旧的字符表，比它新的字符（如 🥰）界面放行、服务端拒绝，以服务端为准；已有环境的名字不受这些新规则限制，照常能打开和操作。重名按不分大小写比较 profiles 下的全部文件和目录。只认磁盘上真实的目录名：结尾带点或空格、8.3 短名这类会被 Windows 换成别的目录的写法一律当作不存在；名字以点或空格结尾的目录（WSL 等工具或别的系统拷来的）不出现在列表里，也不会被操作（Windows 路径会把它们当成旁边去掉点或空格的那个目录），要用它们请先在 WSL 等工具里改名。profiles 开了按目录区分大小写、又有只差大小写的目录（如 `Shop` 与 `shop`）时，两行都会列出，但打开、修改、改名、关闭、回收、导出都按“名称有歧义”拒绝，请先在资源管理器里把其中一个改名。`fingerprint.json` 读不了或不是 JSON 对象（空文件、`null` 等）的环境在列表里标为“配置损坏”，不会被打开或改写（命令行同样拒绝，不再把它当成新环境、用新身份覆盖）；说明只写“读不了或不是有效的 JSON”或启动器给出的出错位置，不带出文件内容。
 - **限制**：令牌在本次服务运行期间有效；界面窗口的浏览器可能把地址（含令牌）和会话存储写进 `ui-data`，进程命令行里也看得到这个地址。能读到这些的人一般也能直接读写 `profiles`，所以不另作防护；安装目录的权限应只给自己。界面要打开网址时只接受 `http://` / `https://`（UNC、`file:` 等会让系统直接连别的主机）。服务一次只处理一个请求：关闭环境时最多等 30 秒（默认 8 秒），这期间其他操作排队。`fp.ps1 -Ui -NoBrowser` 只启动服务并在控制台打印界面地址，供调试和测试；`ui\js\mock-api.js` 是浏览器预览用的模拟数据，不会安装。
@@ -83,7 +113,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D
 - **批量新建**：一次 1–50 个，名称为“前缀 + 补零序号”；模板只含平台、品牌、时区、语言、Canvas、显卡、版本号、内存、分组、备注、内核、本机代理和“没有代理不打开”。先整体检查（重名、字段），有问题一个都不建；每个环境用新的随机种子，CPU 与文字参数按种子生成并互相避开（一批只读一遍现有环境的文字参数，环境很多时不会长时间卡住，挑出的值与逐个新建相同）。
 - **导出 / 导入配置**：导出选中环境的配置（`fp-profiles-<时间>.json`），只有白名单字段：不含旧 `proxy`、未知字段和任何浏览器数据，但含种子，请按敏感文件保管。字段的值按导入的同一套规则检查，有无效的值（例如手改进 `localProxy` 的账号密码、对象、启动器不认的品牌）时整个导出失败并指出环境和字段，不会把那个值带出去。导入一次最多 60 KB、100 个环境，先检查全部字段，有错误一个都不建；重名（不分大小写）时跳过或改成“名称 (2)”；默认“重新生成”：换新种子并重新生成 CPU 与文字参数，文字参数与批量新建一样互相避开（别人给的文件沿用种子，就会和发文件的人、其他导入者共用指纹）；“保留文件里的种子”只用于自己导出的备份，种子与现有环境相同的条目失败（同一个种子就是同一个指纹）。
 - **体检**：行菜单「体检」用这个环境打开离线体检页（见下文）。
-- **内核**：编辑页可以把环境固定到某个内核（默认自动）。内核页显示每个内核的版本、构建清单状态和固定到它的环境数：“清单相符”只表示 `fp-engine.json` 里的内核名称、配方和 `chrome.dll` 大小与目录对得上，不核对文件内容；没有清单的旧构建显示“未验证”；原版内核不是这里构建的，显示“原版内核”。可以一次把未固定的环境固定到当前内核，以后安装别的内核时它们的指纹不会自动变化。固定到原版内核的环境标“原版内核”提醒（Canvas 伪装已禁用，与启动器每次打开时的提醒相同）。
+- **内核**：编辑页可以把环境固定到某个内核（默认自动，即最新内核）。内核页把最新内核列在最前面；没装时可以一键安装：用安装目录里的原版内核在本机生成（约 430 MB，几秒钟，不联网），装好后没有固定内核的环境自动换用它，指纹变化一次。没装、也没有环境在用的旧内核不列出。每个内核显示版本、构建清单状态和固定到它的环境数：“清单相符”只表示 `fp-engine.json` 里的内核名称、配方和 `chrome.dll` 大小与目录对得上，不核对文件内容；没有清单的旧构建显示“未验证”；原版内核不是这里构建的，显示“原版内核”。可以一次把未固定的环境固定到当前内核，以后安装别的内核时它们的指纹不会自动变化；也可以把固定在旧内核上的环境一次改回自动，跟着用最新内核。固定到原版内核的环境标“原版内核”提醒（Canvas 伪装已禁用，与启动器每次打开时的提醒相同）。
 - **网络**：编辑页的“网络”卡片选跟随系统代理 / TUN、没检测到代理就不打开，或本机代理端口（HTTP / SOCKS5）；「检测端口」只连 `127.0.0.1`，显示是否在监听和监听的进程。会不会直连按与启动器同一条规则判断（见下文 `requireProxy`），状态栏、导航角标、网络检查页和编辑页的跟随系统模式都写明原因：TUN 没接管外网路由（如 Tailscale、ZeroTier）或查不了路由、只有 PAC、系统代理同时设了 PAC、按协议的系统代理没有 `https=` / `socks=`、例外列表是 `*` 都算可能直连，不会因为检测到 TUN 或 PAC 就显示正常；状态栏只列真正挡得住直连的出口。网络检查页按环境列出出口，多个环境共用一个本机代理端口时标黄，“没检测到代理就不打开”的环境现在会被拒绝时写明原因；Windows「自动检测设置」开着时说明网络里有 WPAD 时它会优先于手动代理（只作说明，不算风险）。
 - **列表与编辑页的提示**：本机有不止一家厂商的显卡（双显卡笔记本）时，按种子档案、且与其中一块同厂商的环境标“显卡可能不符”（WebGPU 只报浏览器正在用的那块，不随 `powerPreference` 改变，以「体检」为准，或改用真实显卡），隐私防护页分开计数。没保存 CPU 线程数、所用内核又不是隐私内核的环境，CPU 显示“由内核决定”；文字渲染参数显示两位小数，取值与启动参数相同（.NET `0.##` 舍入，例如 0.285 显示 0.29）。编辑页把配置里手改出的无效值（`gpu`、`fullVersion`、`engine`、`localProxy`、`requireProxy`）显示为字段错误并带出原值，不会悄悄改写，用户选择之前不能保存（点一下已经预选的选项也算选择；`requireProxy` 不是 `false` 的非布尔值预选“没检测到代理就不打开”，写坏的本机代理保持“本机代理”、端口留空）；打开编辑页不算改动，运行中的环境随时能保存分组和备注。
 
@@ -127,7 +157,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D
 - 命令行 `-Platform macos` / `linux` 用在 `gpu` 为 `real` 的已有环境上时，不再报 INVALID_CONFIG，而是把 `gpu` 改为 `seed` 和平台一起保存，并提醒“显卡改为按种子档案：macOS / Linux 不能用真实显卡”（与界面编辑页切换平台相同）。没带 `-Platform`、配置里本来就是 macOS / Linux 加 `real` 的仍拒绝。
 - 命令行 `[E]` 只改大小写（如 `asia/tokyo` 改成 `Asia/Tokyo`、`EN-us` 改成 `en-US`）现在也会核对并保存；固定的内核不存在（或 `engine` 写错）时 `[E]` 不改语言、说明原因，同一次输入的时区和种子修改照常保存。
 - `fingerprint.json` 有语法错误时，报错只写“fingerprint.json 不是有效的 JSON（第 N 个字符附近），请手动修复”（取不到位置时不写位置），不再带出文件内容（以前会连旧 `proxy` 的账号密码一起显示）；命令行菜单列环境时遇到这样的配置仍会停下（与以前相同），但会写出是哪个环境。
-- 显卡档案 `data\gpu_profiles_150.json` 只用来给体检页算 WebGL 预期值：缺了或读不了时照常打开（参数不变），只提醒重新运行 `install.ps1`，不再挡住所有环境。
+- 显卡档案 `data\gpu_profiles_150.json` 只用来给体检页算 WebGL 预期值：缺了或读不了时照常打开（参数不变），只提醒重新运行安装程序，不再挡住所有环境。
 - 已有环境没有 `gpu` 字段，按 `seed` 处理，WebGL 仍报按种子的档案（与以前相同），可能与 WebGPU 矛盾；可以在编辑页改为“真实显卡”，像浏览器或驱动升级一样，指纹会变化一次。
 - 命令行打开本机代理环境时，最后一行改为“网络走本机代理 X（失效即断网）”。
 
@@ -183,7 +213,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D
 - `--fingerprint-hardware-concurrency`：内核按种子给出的值（8–32 的偶数）若是常见值（4/6/8/12/16/20/24/32 中不超过本机线程数的）就保留，少见值（10/14/18/22/26/28/30 等）就近改为常见值。`macos` 平台的环境一律不传（包括以前保存过的值），沿用内核按 Apple 机型给出的值；换种子时也不再保存 Windows 取值。
 - 新环境把 `hardwareConcurrency`、`textContrast`、`textGamma` 写入 `fingerprint.json`，并避开其他环境正在使用的文字参数组合；已有环境按种子派生，**不改写**已有配置文件，因此两个已有环境有可能派生出同一组（1281 种组合，13 个环境约 6% 概率），启动器发现时会提醒，可用 `[E]` 给其中一个换种子。`[E]` 或 `-Seed` 换种子时，已保存的这些字段一起重新生成。
 
-**切换到隐私内核会让已有环境的指纹一次性变化**：含文字的 Canvas、音频、ClientRects、字体列表、系统字体名、语音列表、`deviceMemory`，以及**多数**环境的 CPU 线程数（本机 32 线程时 13 个可能值中有 7 个会改，本机线程越少改得越多）。这和浏览器 / 驱动升级带来的变化同类，但已登录账号可能因此遇到额外验证。内核目录存在才会切换；想某个环境的 Canvas 尽量保持不变，可给它写 `"canvas": "noise"`（像素噪声与旧内核相同；用系统 UI 字体或被隐藏中文字体画的文字，以及字体列表、系统字体名、语音等仍按隐私内核）。想完全沿用旧表现，就先不要构建 `chromium-privacy-150`。
+**切换到隐私内核会让已有环境的指纹一次性变化**：含文字的 Canvas、音频、ClientRects、字体列表、系统字体名、语音列表、`deviceMemory`，以及**多数**环境的 CPU 线程数（本机 32 线程时 13 个可能值中有 7 个会改，本机线程越少改得越多）。这和浏览器 / 驱动升级带来的变化同类，但已登录账号可能因此遇到额外验证。安装最新内核后，没有固定内核的环境下次打开就会切换；想某个环境的 Canvas 尽量保持不变，可给它写 `"canvas": "noise"`（像素噪声与旧内核相同；用系统 UI 字体或被隐藏中文字体画的文字，以及字体列表、系统字体名、语音等仍按隐私内核）。想完全沿用旧表现，先在内核页把环境固定到现在的内核。
 
 **仍未覆盖**（所有环境共享本机真实值，可被用来关联同一台机器上的不同环境）：WebGPU 适配器信息（永远是真实显卡）、`gpu` 为 `real` 的环境的 WebGL `UNMASKED_RENDERER`、不含文字的 Canvas / WebGL 图像、音频与 ClientRects（后两项指自然模式下）、屏幕分辨率 / DPR / 可用区域、`maxTouchPoints`、电池状态、存储配额、媒体设备数量等。`gpu` 为 `seed`（含所有没有这个字段的已有环境）时 WebGL 渲染器按种子不同，但会与 WebGPU 矛盾（见下文“内核实测”）。屏幕、设备、定位类开关在 150 内核里不生效，没有使用。`--force-high-performance-gpu` 不改变 WebGL 渲染器和图像；第三方 Cookie 相关偏好（`block_third_party_cookies`、`profile.cookie_controls_mode`、`tracking_protection.*`）和 `--test-third-party-cookie-phaseout` 在离线合成的跨站 iframe 测试里都看不出效果，这些都没有采用。
 
@@ -210,7 +240,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D
 - **品牌**：内核没有 Widevine；`Chrome` 品牌缺真实 Chrome 都有的 19 个 “Google …” 在线语音；`Edge` 品牌没有 PlayReady 和 Edge 的在线语音。
 - **名单与机器有关**：时区名单在生成它的机器上验证，规范化后等于本机时区的别名无法区分是否生效，没有收（本机只有 `Singapore`）；在别的时区重新生成可能略有不同，升级内核后必须重新生成。不带地区的 `zh` 在中文 Windows 上无法区分它是否回落到本机，所以要求写成 `zh-CN` / `zh-TW`。
 - **WebGL 档案表**从隐私内核的 `chrome.dll` 解出；补丁不碰这张表，推断另外三个内核相同，没有逐个实测。
-- **构建器**的原子构建和构建清单只在合成目录里测过，没有对真实原版内核跑过。
+- **安装程序没有代码签名**，内核的 `chrome.dll` 也没有（上游的发布包本来就没有签名）：SmartScreen 和部分安全软件可能提示。只能靠 Releases 的 SHA-256 核对。
+- **按用户安装**：不支持装进 Program Files 给所有用户共用；环境数据和程序在同一个目录里。装在用户目录以外（如 `D:\`）时，同一台电脑上的其他账户可能也能读写这个目录，需要时自己收紧权限。
 - **回收站**：移到回收站时不弹确认框，不在本机固定磁盘上的目录直接拒绝。外壳放不进回收站时（目录比这个盘的回收站容量大、这个盘设成“不将文件移到回收站”）本来会不提示就彻底删除；现在用外壳的删除接口（IFileOperation）的进度回调，在它动手前取消整个操作并报失败，什么都不删（目录比回收站容量大的情况用稀疏文件实测过；“不移到回收站”的设置没有实测，按同一个回调判断）。某一项移动失败（文件被占用、没有权限）时同样立即停止整个操作，按外壳的错误码给出可读的原因；“没有移动任何文件”只在核对过目录和 `fingerprint.json` 都还在时才说，只核对这两项。
 - **本机服务的读槽**：本机服务同时最多处理 64 个正在读取的连接。本机任何程序（包括同一台电脑上的其他 Windows 账户，回环端口对它们也开放，它们拿不到令牌也能做到）保持 64 个只发半截请求头的连接、每 10 秒重连一次，就能让界面的所有请求失败，界面会提示“连不上启动器的界面服务”；关掉那些连接后自动恢复。这一点没有修。
 - **`requireProxy` 不考虑 WPAD 自动检测**：Windows「自动检测设置」开着、网络里真有 WPAD 脚本时，Chromium 会优先用它而不是手动代理，脚本可能对网站返回 `DIRECT`；启动器只读注册表里的手动代理和 PAC 地址，这种情况仍会放行，界面网络页只在自动检测开着时作说明。“系统代理同时设了 PAC 时 Chromium 优先按 PAC 脚本”是按 Chromium 读取 Windows 代理设置的规则判断的，没有在本机改系统代理实测。
@@ -219,7 +250,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D
 
 ## 内核与源码范围
 
-本仓库开放的是启动器、安装器、隐私扩展和测试代码，**不是重新编译的 Chromium 内核**。
+本仓库开放的是启动器、界面、安装程序脚本、隐私扩展、内核补丁和测试代码，**不是重新编译的 Chromium 内核**。源码仓库里没有浏览器二进制；Releases 的安装包里带着打好补丁的 `chromium-privacy-150`：只改了上游发布包里的 `chrome.dll`（20 处，大小不变，每处改动都在 `data\engine_privacy_150.json`），其余文件与上游 ZIP 逐个相同。
 
 截至 2026-11-15，[上游说明](https://github.com/adryfish/fingerprint-chromium#build-from-source)显示 150 版对应补丁采用延迟公开策略。当前本机适配版本为 `150.0.7871.186`；没有用旧版本源码替代后声称已重编 150。
 
@@ -238,6 +269,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D
 依据包括本机 150 x64 反汇编与实际回归，以及上游 [文字测量问题 #96](https://github.com/adryfish/fingerprint-chromium/issues/96)、[子区域不一致 #98](https://github.com/adryfish/fingerprint-chromium/issues/98)、[WebGL 格式问题 #102](https://github.com/adryfish/fingerprint-chromium/issues/102)。版本和补丁前字节必须匹配；未知构建、已修改内核或带签名 DLL 会被拒绝，不关闭签名验证、沙箱或浏览器安全检查。
 
 ### 构建并验证独立修复副本
+
+一般用不着：安装程序自带最新内核，`install.ps1` 和界面的内核页也能在本机构建（`fp-engine.ps1`，按 `data\engine_privacy_150.json` 打补丁，构建前后都核对 SHA-256，结果与下面的构建器逐字节相同）。改补丁、做对照或构建旧类型的内核时才用 Python 构建器。改了补丁之后要重新导出 `data\engine_privacy_150.json`：
+
+```powershell
+python .\tools\repair_canvas.py --source 'D:\fingerprint-chromium\chromium' --export-patch .\data\engine_privacy_150.json
+python .\tests\test_engine_build.py --original 'D:\fingerprint-chromium\chromium'
+```
 
 Python 3.10+。从仓库目录执行，路径换成自己的安装目录：
 
@@ -259,13 +297,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D
 
 原生算法源码在 `tools/canvas_noise_x64.asm`、`tools/font_cjk_filter_x64.asm`、`tools/sysfont_names_x64.asm`、`tools/voice_lang_filter_x64.asm`（共用 `tools/cmdline_find_x64.asm` 从 PEB 读取命令行开关，不调用系统 API）；精确版本补丁在 `tools/canvas_150_patch.json`、`tools/font_150_patch.json`、`tools/sysfont_150_patch.json`、`tools/voice_150_patch.json`；`tools/font_allowlist.py` 从字体文件生成 CJK 白名单和核心字体表；`tools/repair_canvas.py` 组装算法、检查各补丁互不重叠并生成独立内核。没有把整个浏览器二进制放进 Git。其他指纹能力仍取决于上游，升级内核需重新定位与验证，不能把这些偏移用于其他版本。
 
-本仓库不分发浏览器二进制、Claude 脚本或用户环境。项目代码使用 MIT；上游 fingerprint-chromium 使用 [BSD-3-Clause](https://github.com/adryfish/fingerprint-chromium/blob/main/LICENSE)，Chromium 及其组件保留各自许可证。
+仓库和安装包都不含 Claude 脚本或用户环境。项目代码使用 [MIT](LICENSE.txt)；上游 fingerprint-chromium 使用 [BSD-3-Clause](https://github.com/adryfish/fingerprint-chromium/blob/main/LICENSE)，Chromium 及其组件保留各自许可证，全文和修改说明见 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)。修改由本项目负责，请不要就修改后的内核向上游作者寻求支持。
+
+### 制作安装程序
+
+需要 [Inno Setup 7](https://github.com/jrsoftware/issrc/releases) 和上游 Windows ZIP 解压后的原版内核；不需要 Python，启动程序用系统自带的 .NET Framework 编译器编译。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\build.ps1 -Original 'D:\fingerprint-chromium\chromium'
+python .\tests\test_installer.py --setup .\dist\FingerprintBrowser-1.0.0-x64-Setup.exe
+```
+
+`build.ps1` 先按 `packaging\engine-files.json`（上游 ZIP 目录里的大小和 CRC32）逐个核对原版内核的 76 个文件，再构建最新内核、收集程序文件、编译启动程序和安装程序，最后写 `dist\SHA256SUMS.txt`。版本号只写在 `fp.ps1` 的 `$FpVersion`。
 
 ## 验证
 
 ```powershell
 python .\tests\test_launcher.py
 python .\tests\test_launcher_mutations.py
+python .\tests\test_engine_build.py
+python .\tests\test_installer.py
 python -m pip install websocket-client
 python .\tests\test_ui_server.py
 python .\tests\test_selfcheck.py --kernel 'D:\fingerprint-chromium\chromium-privacy-150'
@@ -273,7 +324,9 @@ python .\tests\test_extension.py --chrome 'D:\fingerprint-chromium\chromium\chro
 ```
 
 - 启动器/安装器测试：临时合成配置、模拟启动，检查旧/新环境的共享防护、无强制代理或 DNS 参数、原配置逐字节保留、运行中环境拒绝覆盖偏好，以及重复安装不修改内核或用户数据；隐私内核下的自然模式参数（用 Python 复刻文档算法逐项比对：派生的文字参数 / CPU / 内存档位、新环境字段及撞车时顺延、`[E]` 和 `-Seed` 换种子后的新值；同环境多次启动一致、两个已有环境撞车时提醒、以 `.` 结尾的环境名不误报、`"canvas": "noise"` 不传文字参数、自然模式关闭 Canvas / 音频 / ClientRects 噪声而 noise 环境不关、旧修复内核不传任何 `--disable-spoofing`、原内核只关 Canvas、`macos` 不传 CPU），命令行和 `fingerprint.json` 里注入开关的 brand / platform / 时区 / 语言 / 种子 / `-Url`（带空格、换行、NUL、数组、数字等）都被拒绝，且不改写配置、不写首选项，带不带命令行覆盖都一样（每次启动都核对参数里没有 `--remote-debugging-*`、`--no-sandbox`、空白或控制字符，网址都在 `--` 之后），其他环境配置损坏或种子不是数字时不影响启动、当前环境种子不是数字时明确报错、当前环境的 `fingerprint.json` 是空文件或不是 JSON 对象时拒绝启动且不覆盖、默认拒绝本地网络访问权限。新字段（假内核目录放 `150.0.7871.186.manifest` 和 `locales\*.pak`，在 `fp.ps1` 的作用域里成批运行）：95 次参数逐项精确比对的启动和 108 次拒绝（拒绝时不启动、不写首选项、不写 `state.json`、不改配置），覆盖时区名单（含大小写提示）、语言包和语言写法（文字子标签、三段、变体、大小写、单独的 `zh`）、`gpu` 在各内核的写法（`-Platform macos` / `linux` 把真实显卡改为按种子）、只对 `Chrome` 紧跟品牌传的版本号、本机代理（端口预检、`--proxy-server` 在扩展之前、不加例外列表、按端口的共用出口提醒）、`requireProxy`（只有 PAC、系统代理加 PAC、只有 `http=` / `ftp=`、例外列表 `*`、不接管外网路由的 TUN、只有个别地址走 TUN、查不了路由、IPv6 绕过都拒绝，拒绝文字和“当前流量可能直连”提醒逐字核对；判断路由的函数用假的 `Find-NetRoute` 单独测查询的地址、部分接管、抛异常和命令不存在）、固定内核（ENGINE_MISSING，构建清单的 id、配方或大小不符时 ENGINE_MISMATCH）、`state.json` 与换内核提醒、品牌和 CPU 提醒、语法错误的配置报错不带原文，以及 `Get-FpLaunchPlan` 给自检页的 Expected；显卡档案缺失或损坏时照常启动、参数不变；命令行菜单（菜单头按同一规则显示第一条原因、选好环境后重新读取网络、`[E]` 只改大小写也保存、固定内核缺失时不改语言、损坏的配置报出环境名而不带原文）；数据文件格式、构建器的原子构建与清单（改名那一刻清单已在临时目录里，清单写不成或写坏时不留目录，以前中断留下的临时目录只提示不删除），安装器确实装上 `data\`、`check\` 和 `ui\` 的全部文件。已有环境的参数另与改动前的启动器（`tests/fixtures/fp_prechange.ps1`，只用作对照）直接对照：75 个没有新字段的配置（含 BOM、`-Url` 和会保存配置的命令行覆盖）在三种内核布局下，参数、内核和保存后的 `fingerprint.json` 逐字节相同。`tests/test_launcher_mutations.py` 逐个注入 55 种破坏（原有 17 种，加上去掉 gpu 写法、去掉版本号、跳过端口预检、时区只查字符集、忽略 `engine`、不核对构建清单、时区不分大小写、语言只查格式、按自动内核查语言包、本机代理允许别的主机、加例外列表、忽略 `requireProxy`、只有 PAC 也算有代理、不接管外网路由的 TUN 也算、IPv6 绕过也放行、显卡档案读不了就挡住启动、两位小数改用银行家舍入、macOS / Linux 允许真实显卡、各类提醒和 `state.json` 缺失、新环境不写 `gpu`；再加上 TUN 只要存在就算接管、摘要不用路由判定、系统代理加 PAC 仍放行、按协议的代理没有 https 也算、不查 `https=` / `socks=`、忽略例外列表 `*`、语言允许文字子标签或三段、语言不查大小写、`[E]` 不区分大小写、菜单用旧网络快照、不核对清单配方、共用出口连协议一起比、JSON 报错带原文、`-Platform macos` 保留真实显卡），先确认未改动的副本通过，再确认启动器测试每次都会失败。
-- 图形界面服务测试（`tests/test_ui_server.py`）：临时安装目录和合成环境，替换掉启动进程、打开文件夹和进程查询，不打开任何窗口。检查只绑定 `127.0.0.1`（局域网地址连不上）、静态文件白名单（路径穿越、大小写、`mock-api.js`、`fp.ps1` 都是 404）与 CSP / no-store / nosniff / CORP 头、Host 必须完全一致；接口缺令牌或令牌不对 401、Origin 不对 403、非 JSON 415、GET / OPTIONS 405 且从不带 CORS 头、坏请求体 400、超长 413；逐个接口用 Python 复刻的启动器算法核对（列表原样返回启动器认识的字段和派生值、不返回旧 `proxy`、大种子按文字、损坏的配置被标出；新建的字段与生成值；修改只动给出的键；打开走启动器同一函数的参数、首选项与撞车提醒，网址在 `--` 之后），各种注入值、改名、运行中、不存在的环境、空文件或不是 JSON 对象的配置、按码点检查不合格的名称（Default_Ignorable 字符含补充平面上的、特殊空格、私用区和未分配字符、非 NFC 写法；新建、改名、导入都查）、`http(s)` 以外的网址（UNC、`file:`、`data:` 等）都被拒绝且不留文件、不启动；数字字段的 `NaN` / `Infinity` 被拒绝，手写进配置的裸 `NaN` / `Infinity` 在列表里为 null、导出被拒绝；有语法错误的配置在所有接口的响应里都不带出文件内容（旧 `proxy` 的账号密码）；字段名大小写写错时按启动器实际用的值显示，嵌套的旧字段修改后原样保留；一点一点送的请求 10 秒内被断开，超过 128 KB 的请求体被拒绝（60 KB 的导入文件放进请求后可能超过 64 KB）；文件夹只开安装目录内的；设置校验后保存并决定首帧主题。新接口逐个有正反例：时区 / 语言 / 品牌 / gpu / 版本号 / 本机代理 / 内核 / 分组 / 备注的校验，运行中的环境只能改分组和备注，`check: true` 打开的体检网址（安装目录名带空格、`#`、`%` 和中文）与解码后的 Expected，PROXY_DOWN / NO_PROXY（只有 PAC、系统代理加 PAC、只有 `http=` / `ftp=`、例外列表 `*`、Tailscale 这类不接管外网路由的 TUN、查不了路由、IPv6 绕过、摘要不完整都拒绝，拒绝文字逐字核对）/ ENGINE_MISSING / ENGINE_MISMATCH（含配方不对应）回 409 且不启动；网络摘要的新字段（`coversHttps`、`bypassAll`、`autoDetect`、`routeError`；摘要缺字段时 `coversHttps`、`bypassAll`、`routed` 为 null）；改名（含只改大小写、越界名、别名、重名、被占用的目录）、回收站（包装函数只收到确切的目录，运行中和不存在的逐个失败）、关闭（替身进程的 `Chrome_WidgetWin_` 窗口收到 WM_CLOSE，不理会关闭的报“仍在运行”，名称里带“ --type=”的环境照样关掉，快照之后进程号被别的程序复用时不发消息，从不结束进程）、批量修改 / 新建（预检失败不留目录）、导出只含白名单键且值合法（`localProxy` 里的账号密码、对象、不认识的品牌整体拒绝、不带出值）、导入到另一个全新安装目录后逐键相等、种子冲突、默认重新生成种子。`mock-api.js`、`api.js` 与服务的接口表逐个函数、逐个参数对照，同一串 37 次调用在模拟数据层和真实服务上得到相同结构的结果、错误类别和出错字段。规则两边对照：`rules.js` 与服务对 39 个名称的接受、拒绝和提示逐字相同；网络判定对 1545 个合成网络摘要（含缺字段的），`fp.ps1` 的 `Get-FpDirectRisk`、`requireProxy` 拒绝文字和“当前流量可能直连”提醒，与按文档写的 Python 复刻、`util.js` 在 `ConvertTo-UiNetwork` 形状上算出的结果逐字相同，这个形状与 `mock-api.js` 的每个网络预设一致；语言写法在 5 组语言包名单下 `Test-FpLang` 与 `rules.js` 判定相同，共有的提示除“语言「X」”前缀外相同。装了 Chrome 时再用无头 Chrome（只连回环：其他地址交给不存在的代理、域名一律解析失败、关闭后台联网）加载真实界面，确认令牌从地址去掉、通过表单编辑和新建环境都写进了文件，并且界面预览的启动参数（`util.js` 的 `launchArgs`）与启动器真正传的参数逐项相同（旧环境、真实显卡 / 按种子、版本号、本机代理、固定内核、噪声模式、macOS、1.005、0.285 这类正好在两位小数舍入边界上的值）。最后用一个几秒后退出的替身进程检查 `-Ui` 只开一个 `--app` 窗口（当前内核、`ui-data`、关闭伪装、没有调试开关），窗口关闭后服务退出；再直接调用真正的 `Move-FpToRecycleBin`：网络路径和不存在的目录拒绝，比回收站容量还大的环境目录（稀疏文件，不占磁盘空间）拒绝且文件一个不少，文件被占用的环境目录（测试进程锁住其中全部文件和目录，先确认它确实改不了名）整体失败、给出可读的原因且文件一个不少，回收站里没有多出任何东西；另用替身外壳确认只有目录和配置都还在时才说“没有移动任何文件”。另起的临时安装目录还检查：名字以点或空格结尾的目录（经 `\\?\` 路径建）不列出、不被任何操作碰到；按目录区分大小写的 profiles（只对测试自己的临时目录执行 `fsutil setCaseSensitiveInfo`）里只差大小写的环境按“名称有歧义”拒绝，关闭时两个替身进程都收不到 WM_CLOSE，新建、改名、批量、导入都不产生只差大小写的名字；先放 400 个占位环境，批量新建和导入（重新生成）各 20 个，按服务进程的读操作计数确认一批只读一遍 profiles，挑出的文字参数与每建一个都重读时相同。
+- 内核构建测试（`tests/test_engine_build.py`）：用小的合成内核和合成补丁检查 `fp-engine.ps1`——改动落在文件首尾、4 MB 分块内和跨分块时都写对，清单的键和值，空目录和文件时间保留，原版内核不变；原文件不对（SHA-256 或大小）、写坏、中途出错、补丁文件格式不对时不留任何目录；以前中断留下的临时目录只在没有构建占用时清理；后台构建的进度；`install.ps1` 自动构建、不重复构建、构建不了时说明原因。加 `--original <原版内核>` 时核对提交的补丁文件与 `tools/repair_canvas.py` 一致，并构建真实内核逐字节比较。
+- 安装程序测试（`tests/test_installer.py`）：安装清单没有遗漏文件、各处的版本号和内核名称一致、脚本编码、启动程序能编译。加 `--setup <安装程序>` 时真正静默安装到临时目录：文件逐个比对、卸载信息和开始菜单、原位升级（环境数据不变；内核相同时跳过，正在运行的浏览器不受影响；内核不同而正在使用时拒绝且不改动任何文件；关闭后修复；复制到一半失败时原来的程序文件都还在，启动器拒绝换了一半的内核，重新安装后恢复；清单坏了能修好）、不能用的安装位置、卸载保留环境数据、`/DELETEDATA=1` 全部删除。已经用安装程序装了本产品时拒绝运行；不改已有的桌面快捷方式。
+- 图形界面服务测试（`tests/test_ui_server.py`）：临时安装目录和合成环境，替换掉启动进程、打开文件夹和进程查询，不打开任何窗口。检查只绑定 `127.0.0.1`（局域网地址连不上）、静态文件白名单（路径穿越、大小写、`mock-api.js`、`fp.ps1` 都是 404）与 CSP / no-store / nosniff / CORP 头、Host 必须完全一致；接口缺令牌或令牌不对 401、Origin 不对 403、非 JSON 415、GET / OPTIONS 405 且从不带 CORS 头、坏请求体 400、超长 413；逐个接口用 Python 复刻的启动器算法核对（列表原样返回启动器认识的字段和派生值、不返回旧 `proxy`、大种子按文字、损坏的配置被标出；新建的字段与生成值；修改只动给出的键；打开走启动器同一函数的参数、首选项与撞车提醒，网址在 `--` 之后），各种注入值、改名、运行中、不存在的环境、空文件或不是 JSON 对象的配置、按码点检查不合格的名称（Default_Ignorable 字符含补充平面上的、特殊空格、私用区和未分配字符、非 NFC 写法；新建、改名、导入都查）、`http(s)` 以外的网址（UNC、`file:`、`data:` 等）都被拒绝且不留文件、不启动；数字字段的 `NaN` / `Infinity` 被拒绝，手写进配置的裸 `NaN` / `Infinity` 在列表里为 null、导出被拒绝；有语法错误的配置在所有接口的响应里都不带出文件内容（旧 `proxy` 的账号密码）；字段名大小写写错时按启动器实际用的值显示，嵌套的旧字段修改后原样保留；一点一点送的请求 10 秒内被断开，超过 128 KB 的请求体被拒绝（60 KB 的导入文件放进请求后可能超过 64 KB）；文件夹只开安装目录内的；设置校验后保存并决定首帧主题。新接口逐个有正反例：时区 / 语言 / 品牌 / gpu / 版本号 / 本机代理 / 内核 / 分组 / 备注的校验，运行中的环境只能改分组和备注，`check: true` 打开的体检网址（安装目录名带空格、`#`、`%` 和中文）与解码后的 Expected，PROXY_DOWN / NO_PROXY（只有 PAC、系统代理加 PAC、只有 `http=` / `ftp=`、例外列表 `*`、Tailscale 这类不接管外网路由的 TUN、查不了路由、IPv6 绕过、摘要不完整都拒绝，拒绝文字逐字核对）/ ENGINE_MISSING / ENGINE_MISMATCH（含配方不对应）回 409 且不启动；网络摘要的新字段（`coversHttps`、`bypassAll`、`autoDetect`、`routeError`；摘要缺字段时 `coversHttps`、`bypassAll`、`routed` 为 null）；改名（含只改大小写、越界名、别名、重名、被占用的目录）、回收站（包装函数只收到确切的目录，运行中和不存在的逐个失败）、关闭（替身进程的 `Chrome_WidgetWin_` 窗口收到 WM_CLOSE，不理会关闭的报“仍在运行”，名称里带“ --type=”的环境照样关掉，快照之后进程号被别的程序复用时不发消息，从不结束进程）、批量修改 / 新建（预检失败不留目录）、导出只含白名单键且值合法（`localProxy` 里的账号密码、对象、不认识的品牌整体拒绝、不带出值）、导入到另一个全新安装目录后逐键相等、种子冲突、默认重新生成种子。`mock-api.js`、`api.js` 与服务的接口表逐个函数、逐个参数对照，同一串 39 次调用在模拟数据层和真实服务上得到相同结构的结果、错误类别和出错字段。规则两边对照：`rules.js` 与服务对 39 个名称的接受、拒绝和提示逐字相同；网络判定对 1545 个合成网络摘要（含缺字段的），`fp.ps1` 的 `Get-FpDirectRisk`、`requireProxy` 拒绝文字和“当前流量可能直连”提醒，与按文档写的 Python 复刻、`util.js` 在 `ConvertTo-UiNetwork` 形状上算出的结果逐字相同，这个形状与 `mock-api.js` 的每个网络预设一致；语言写法在 5 组语言包名单下 `Test-FpLang` 与 `rules.js` 判定相同，共有的提示除“语言「X」”前缀外相同。装了 Chrome 时再用无头 Chrome（只连回环：其他地址交给不存在的代理、域名一律解析失败、关闭后台联网）加载真实界面，确认令牌从地址去掉、通过表单编辑和新建环境都写进了文件，并且界面预览的启动参数（`util.js` 的 `launchArgs`）与启动器真正传的参数逐项相同（旧环境、真实显卡 / 按种子、版本号、本机代理、固定内核、噪声模式、macOS、1.005、0.285 这类正好在两位小数舍入边界上的值）。最后用一个几秒后退出的替身进程检查 `-Ui` 只开一个 `--app` 窗口（当前内核、`ui-data`、关闭伪装、没有调试开关），窗口关闭后服务退出；界面开着时再次打开只把已有窗口提到前面、不启动第二个，窗口带着与快捷方式相同的任务栏标识；在只有合成原版内核的安装目录里用 `buildEngine` 构建最新内核（进度、重复点击、成为默认内核、失败不留目录）；再直接调用真正的 `Move-FpToRecycleBin`：网络路径和不存在的目录拒绝，比回收站容量还大的环境目录（稀疏文件，不占磁盘空间）拒绝且文件一个不少，文件被占用的环境目录（测试进程锁住其中全部文件和目录，先确认它确实改不了名）整体失败、给出可读的原因且文件一个不少，回收站里没有多出任何东西；另用替身外壳确认只有目录和配置都还在时才说“没有移动任何文件”。另起的临时安装目录还检查：名字以点或空格结尾的目录（经 `\\?\` 路径建）不列出、不被任何操作碰到；按目录区分大小写的 profiles（只对测试自己的临时目录执行 `fsutil setCaseSensitiveInfo`）里只差大小写的环境按“名称有歧义”拒绝，关闭时两个替身进程都收不到 WM_CLOSE，新建、改名、批量、导入都不产生只差大小写的名字；先放 400 个占位环境，批量新建和导入（重新生成）各 20 个，按服务进程的读操作计数确认一批只读一遍 profiles，挑出的文字参数与每建一个都重读时相同。
 - 自检页测试（`tests/test_selfcheck.py`）：静态检查 CSP、没有内联脚本和网络接口；在无头浏览器里只加载 `check.js`，用 71 组合成数据逐条核对 21 条规则（全部一致时没有矛盾；偏移相同但名字不同的时区判提醒、真正的别名正反两向都判正常；按种子但没有显卡档案判不适用；非 Chrome 品牌不建议改完整版本号），以及 `data\timezones.txt` 的全部时区按内核规范名回报时不误报回落。有隐私内核时，参数、Expected 和体检网址都取自启动器本身（临时安装目录里跑 `Get-FpLaunchPlan` 和服务的 `Get-UiCheckUrl`）：一致的自然模式环境没有矛盾、重载后只有本地请求；按种子且余数为 0 的 Intel 档案报 WebGL / WebGPU 厂商矛盾；拼错的时区启动器拒绝，直接传给内核时报时区回落；没有预期值时 21 项都是“不适用”（只看自身的项也不判定）。内核目录在测试前后不变。
 - 扩展测试：临时空环境、真正的 headless Chromium DNR 引擎；CDP 生成离线页面和响应。无扩展与有扩展对照，检查 5 个采集请求、6 个非匹配请求、跨站发起范围、定位拒绝和既定时区。
 - Canvas 测试：真实原版/修复内核对照，含同种子重启、不同种子、DOM/Offscreen/Worker、一像素/奇数尺寸、PNG 各输出路径、局部读取、重复读取、12 个文字指标，以及 WebGL 行跨度/打包读回的边界哨兵。只使用合成图案和临时空环境。
