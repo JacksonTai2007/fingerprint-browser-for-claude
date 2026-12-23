@@ -44,7 +44,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # 版本号只写在这里：界面的「关于」、启动程序和安装器都从这一行取（packaging\build.ps1）
-$FpVersion = '1.0.0'
+$FpVersion = '1.1.0'
 $Interactive = -not $Name -and -not $Ui
 trap {
     Write-Host "出错：$_" -ForegroundColor Red

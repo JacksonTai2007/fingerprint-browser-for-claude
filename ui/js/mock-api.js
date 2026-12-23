@@ -515,7 +515,7 @@
     buildData();
     const current = autoEngine();
     return {
-      version: '1.0.0', installDir: INSTALL_DIR, profilesDir: PROFILES_DIR, machine: clone(machine),
+      version: '1.1.0', installDir: INSTALL_DIR, profilesDir: PROFILES_DIR, machine: clone(machine),
       engine: current ? { id: current.id, label: current.label, naturalMode: current.naturalMode, version: current.version } : null,
       network: clone(network),
     };

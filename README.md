@@ -36,7 +36,7 @@ Windows 上的多环境指纹浏览器：每个环境有独立的指纹、登录
 - **没有代码签名**：SmartScreen 可能提示“未知发布者”，点「更多信息 > 仍要运行」。请只从本仓库的 Releases 下载，并核对校验和：
 
 ```powershell
-Get-FileHash .\FingerprintBrowser-1.0.0-x64-Setup.exe -Algorithm SHA256
+Get-FileHash .\FingerprintBrowser-1.1.0-x64-Setup.exe -Algorithm SHA256
 ```
 
 结果要与 Releases 里 `SHA256SUMS.txt` 的值相同。
@@ -46,7 +46,7 @@ Get-FileHash .\FingerprintBrowser-1.0.0-x64-Setup.exe -Algorithm SHA256
 安装程序用 Inno Setup 制作，部署工具可以按标准参数静默安装。它按用户安装，要用使用者自己的账户运行，不要用 SYSTEM 账户。
 
 ```powershell
-.\FingerprintBrowser-1.0.0-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:\Apps\FingerprintBrowser" /MERGETASKS="!desktopicon" /LOG="D:\setup.log"
+.\FingerprintBrowser-1.1.0-x64-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:\Apps\FingerprintBrowser" /MERGETASKS="!desktopicon" /LOG="D:\setup.log"
 ```
 
 | 参数 / 退出码 | 说明 |
@@ -308,7 +308,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -InstallDir 'D
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\packaging\build.ps1 -Original 'D:\fingerprint-chromium\chromium'
-python .\tests\test_installer.py --setup .\dist\FingerprintBrowser-1.0.0-x64-Setup.exe
+python .\tests\test_installer.py --setup .\dist\FingerprintBrowser-1.1.0-x64-Setup.exe
 ```
 
 电脑上已经用安装程序装了本产品时，加 `-Fast -TestIdentity` 编译一个名称和 AppId 不同的测试安装包来跑这个测试，两边互不影响。
