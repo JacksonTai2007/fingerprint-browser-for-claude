@@ -9,6 +9,7 @@
  * 令牌只在本次界面服务运行期间有效，能读到这些的人本来也能直接改 profiles，所以不另作防护。
  * 出错：非 2xx 时响应体为 { error: { code, message, fields? } }；有 fields 时抛 FP.ValidationError，否则抛带 code 的 Error。
  * 2xx 但响应体不是合法 JSON 时抛 code 为 'BAD_RESPONSE' 的 Error（启动器返回了无法解析的数据），不返回 null。
+ * 最后一个参数是 AbortSignal 时只用来中止请求（抛 code 为 'ABORTED' 的 Error），不发给启动器。
  */
 (function () {
   'use strict';
@@ -26,7 +27,7 @@
     try { token = sessionStorage.getItem(KEY) || ''; } catch { token = ''; }
   }
 
-  async function call(method, args) {
+  async function call(method, args, signal) {
     if (!token) throw fail('NO_TOKEN', '界面缺少启动器的令牌：请关闭这个窗口，从启动器重新打开界面。');
     let res;
     try {
@@ -37,8 +38,10 @@
         cache: 'no-store',
         credentials: 'omit',
         redirect: 'error',
+        signal,
       });
     } catch {
+      if (signal?.aborted) throw fail('ABORTED', '已取消');
       throw fail('DISCONNECTED', '连不上启动器的界面服务，它可能已经退出：请关闭这个窗口，从启动器重新打开界面。');
     }
     let data = null, parsed = true;
@@ -52,7 +55,7 @@
     if (err.fields && typeof err.fields === 'object' && Object.keys(err.fields).length) throw new FP.ValidationError(err.fields);
     throw fail(err.code || `HTTP_${res.status}`, err.message || `启动器返回了错误（HTTP ${res.status}）`);
   }
-  const method = (name) => (...args) => call(name, args);
+  const method = (name) => (...args) => (args.at(-1) instanceof AbortSignal ? call(name, args.slice(0, -1), args.at(-1)) : call(name, args));
 
   // 与 mock-api.js 开头的函数表一一对应
   FP.api = {
@@ -72,6 +75,7 @@
     importProfiles: method('importProfiles'),
     launchProfile: method('launchProfile'),
     checkLocalProxy: method('checkLocalProxy'),
+    checkProxy: method('checkProxy'),
     openProfileFolder: method('openProfileFolder'),
     openProfilesFolder: method('openProfilesFolder'),
     openInstallFolder: method('openInstallFolder'),

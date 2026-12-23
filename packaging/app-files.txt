@@ -4,8 +4,6 @@
 fp.ps1
 fp-ui.ps1
 fp-engine.ps1
-extensions/claude-privacy/manifest.json
-extensions/claude-privacy/rules.json
 # 内核认识的时区、按种子的显卡档案、最新内核的补丁（fp-engine.ps1 在本机构建时用）
 data/timezones.txt
 data/gpu_profiles_150.json
@@ -24,6 +22,7 @@ ui/js/icons.js
 ui/js/rules.js
 ui/js/api.js
 ui/js/util.js
+ui/js/proxy.js
 ui/js/app.js
 ui/js/editor.js
 ui/js/pages.js

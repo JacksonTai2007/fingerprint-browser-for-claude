@@ -8,8 +8,9 @@
 -Iscc      Inno Setup 7 的 ISCC.exe；省略时在常见位置找。
 -OutDir    产物目录，默认是仓库的 dist。
 -Fast      不压缩，只用来试装（产物很大，不要发布）。
+-TestIdentity  换一个 AppId 和名称（文件名带 -Test）：装着正式版的电脑上也能跑 tests\test_installer.py --setup，两边互不影响。不要发布。
 
-步骤：核对原版内核 → 打补丁构建最新内核（fp-engine.ps1）→ 按 packaging\app-files.txt 收集程序文件 → 编译启动程序
+步骤：核对原版内核 → 打补丁构建最新内核（fp-engine.ps1）→ 按 packaging\app-files.txt 收集程序文件 → 编译启动程序和代理转发程序
 → 编译安装程序 → 算 SHA-256。需要 Windows 自带的 .NET Framework 4，不需要 Python。
 #>
 [CmdletBinding()]
@@ -17,7 +18,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Original,
     [string]$Iscc = '',
     [string]$OutDir = '',
-    [switch]$Fast
+    [switch]$Fast,
+    [switch]$TestIdentity
 )
 
 $ErrorActionPreference = 'Stop'
@@ -76,7 +78,7 @@ foreach ($rel in $files) {
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to))
     [IO.File]::Copy((Join-Path $repo $rel.Replace('/', '\')), $to)
 }
-& (Join-Path $here 'build-launcher.ps1') -OutFile (Join-Path $app 'FingerprintBrowser.exe')
+& (Join-Path $here 'build-launcher.ps1') -OutDir $app
 $version = (Get-Item -LiteralPath (Join-Path $app 'FingerprintBrowser.exe')).VersionInfo.ProductVersion
 
 # ---------- 最新内核 ----------
@@ -110,14 +112,16 @@ $license = [IO.File]::ReadAllText((Join-Path $here 'license-page.txt'), [Text.En
 [IO.File]::WriteAllText((Join-Path $stage 'license-page.txt'), ($license -replace '\r?\n', "`r`n"), $utf8Bom)
 
 # ---------- 安装程序 ----------
-$setup = Join-Path $OutDir "FingerprintBrowser-$version-x64-Setup.exe"
+$suffix = if ($TestIdentity) { '-Test' } else { '' }
+$identity = if ($TestIdentity) { @('/DAppName=指纹浏览器（安装测试）', '/DAppGuid=0C0A7E57-0000-4000-8000-000000000001', "/DSetupSuffix=$suffix") } else { @() }
+$setup = Join-Path $OutDir "FingerprintBrowser-$version-x64-Setup$suffix.exe"
 if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup -Force }
 $compression = if ($Fast) { 'none' } else { 'lzma2/ultra64' }
 Write-Host "正在编译安装程序（$compression）…"
-& $Iscc '/Qp' "/DAppVersion=$version" "/DStageDir=$stage" "/DOutputDir=$OutDir" "/DEngineFilesInc=$inc" `
+& $Iscc '/Qp' @identity "/DAppVersion=$version" "/DStageDir=$stage" "/DOutputDir=$OutDir" "/DEngineFilesInc=$inc" `
     "/DEngineSha256=$($patch.ResultSha256)" "/DEngineVersion=$($patch.SourceVersion)" "/DEngineBytes=$engineBytes" "/DAppCompression=$compression" (Join-Path $here 'FingerprintBrowser.iss')
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup 编译失败（退出码 $LASTEXITCODE）。" }
 
 $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-[IO.File]::WriteAllText((Join-Path $OutDir 'SHA256SUMS.txt'), "$hash  $([IO.Path]::GetFileName($setup))`n", $utf8)
+[IO.File]::WriteAllText((Join-Path $OutDir "SHA256SUMS$suffix.txt"), "$hash  $([IO.Path]::GetFileName($setup))`n", $utf8)
 Write-Host ("完成：{0}（{1:N1} MB）`nSHA-256 {2}" -f $setup, ((Get-Item -LiteralPath $setup).Length / 1MB), $hash)

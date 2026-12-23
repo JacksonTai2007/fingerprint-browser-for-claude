@@ -2,12 +2,13 @@
 
 Without arguments: static checks of the file list, versions, ids, line endings and the launcher build; nothing is installed.
 
-With --setup <FingerprintBrowser-x.y.z-x64-Setup.exe> also installs for real into a temporary directory (its name has a
+With --setup <FingerprintBrowser-x.y.z-x64-Setup-Test.exe> (packaging/build.ps1 -Fast -TestIdentity; the release build works too) also installs for real into a temporary directory (its name has a
 space and Chinese characters), silently and without a desktop shortcut, and checks: every file, the Windows uninstall entry
 and Start menu shortcut, upgrades in place (profiles untouched, the same engine skipped while a browser is using it, a
 different engine refused while in use and repaired afterwards, a copy that fails half way leaves the old version working),
-refused locations, uninstall keeping the profiles and /DELETEDATA=1 removing them. The installer registers itself for the current user while the test runs, so the test refuses to
-run when the product is already installed with it; an existing desktop shortcut is only compared, never changed.
+refused locations, uninstall keeping the profiles and /DELETEDATA=1 removing them. The installer registers itself for the current user while the test runs. The -Test build has a name
+and an id of its own, so it can run next to a real installation; the release build is refused when the product is already installed with it. An existing desktop shortcut is only
+compared, never changed. Requires: pip install cryptography
 """
 import argparse
 import ctypes
@@ -19,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import winreg
 from pathlib import Path
@@ -27,10 +29,13 @@ ROOT = Path(__file__).resolve().parents[1]
 PS = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
 QUIET = dict(creationflags=subprocess.CREATE_NO_WINDOW)
 ISS = (ROOT / 'packaging/FingerprintBrowser.iss').read_text('utf-8-sig')
-APP_ID = re.search(r'^AppId=\{(\{[0-9A-F-]{36}\})\s*$', ISS, re.M).group(1)
-UNINSTALL_KEY = rf'Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP_ID}_is1'
+APP_GUID = re.search(r'^\s*#define AppGuid "([0-9A-F-]{36})"\s*$', ISS, re.M).group(1)
+TEST_NAME, TEST_GUID = re.search(r"/DAppName=([^']+)', '/DAppGuid=([0-9A-F-]{36})'", (ROOT / 'packaging/build.ps1').read_text('utf-8-sig')).groups()
+IDENTITY = {'name': '指纹浏览器', 'guid': APP_GUID}
 VERSION = re.search(r"^\$FpVersion = '(\d+\.\d+\.\d+)'\r?$", (ROOT / 'fp.ps1').read_text('utf-8-sig'), re.M).group(1)
 ENGINE = 'chromium-privacy-150'
+# Compiled by packaging/build-launcher.ps1: the launcher and the proxy relay
+PROGRAMS = ('FingerprintBrowser.exe', 'FingerprintProxy.exe')
 
 
 def app_files():
@@ -40,12 +45,14 @@ def app_files():
 def static_checks():
     files = app_files()
     assert len(files) == len(set(files)) and all((ROOT / f).is_file() for f in files), files
-    # A new file of the interface, check page, data or extension must be listed (or be one of the known exceptions)
-    for folder in ('ui', 'check', 'data', 'extensions/claude-privacy'):
-        have = {p.relative_to(ROOT).as_posix() for p in (ROOT / folder).rglob('*') if p.is_file() and '_metadata' not in p.parts}
+    # A new file of the interface, check page or data must be listed (or be one of the known exceptions)
+    for folder in ('ui', 'check', 'data'):
+        have = {p.relative_to(ROOT).as_posix() for p in (ROOT / folder).rglob('*') if p.is_file()}
         assert have - set(files) == ({'ui/js/mock-api.js'} if folder == 'ui' else set()), have - set(files)
     assert not [f for f in files if f.startswith(('profiles', 'ui-data', 'chromium', 'tools', 'tests', 'packaging'))], files
-    assert ISS.count(APP_ID) == 2, 'the version check must read the uninstall entry of the same AppId'
+    assert ISS.count(APP_GUID) == 1 and 'AppId={{{#AppGuid}}\r\n' in (ROOT / 'packaging/FingerprintBrowser.iss').read_bytes().decode('utf-8-sig') and ISS.count('{{#AppGuid}}_is1') == 1, \
+        'the version check must read the uninstall entry of the same AppId'
+    assert TEST_GUID != APP_GUID and TEST_NAME != '指纹浏览器'
     engine = re.search(r'^#define EngineId "([^"]+)"', ISS, re.M).group(1)
     first = re.search(r"\$FpEngineTable = @\(\s*\[pscustomobject\]@\{ Id = '([^']+)'", (ROOT / 'fp.ps1').read_text('utf-8-sig')).group(1)
     patch = json.loads((ROOT / 'data/engine_privacy_150.json').read_text('utf-8'))
@@ -57,16 +64,17 @@ def static_checks():
         raw = path.read_bytes()
         assert raw.startswith(b'\xef\xbb\xbf') and raw.count(b'\n') == raw.count(b'\r\n'), f'{path.name}: needs a BOM and CRLF (Windows PowerShell 5.1)'
     with tempfile.TemporaryDirectory(prefix='fp-launcher-') as d:
-        exe = Path(d) / 'FingerprintBrowser.exe'
-        r = subprocess.run([PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'packaging/build-launcher.ps1'), '-OutFile', str(exe)],
+        r = subprocess.run([PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ROOT / 'packaging/build-launcher.ps1'), '-OutDir', d],
                            capture_output=True, timeout=120, **QUIET)
-        assert r.returncode == 0 and exe.is_file(), (r.stdout + r.stderr).decode('oem', 'replace')
-        assert [p.name for p in Path(d).iterdir()] == [exe.name]
-        info = file_version(exe)
-        assert (info['ProductVersion'], info['FileVersion'], info['ProductName']) == (VERSION, VERSION + '.0', '指纹浏览器'), info
-        assert exe.read_bytes().count(b'PerMonitorV2') == 1 and b'asInvoker' in exe.read_bytes()
-    print(f'PASS: the {len(files)} listed files are complete, ids and versions agree ({VERSION}), scripts have BOM and CRLF, and the launcher builds with '
-          'its version, manifest and icon')
+        assert r.returncode == 0, (r.stdout + r.stderr).decode('oem', 'replace')
+        assert sorted(p.name for p in Path(d).iterdir()) == sorted(PROGRAMS)
+        for exe in Path(d).iterdir():
+            info = file_version(exe)
+            assert (info['ProductVersion'], info['FileVersion'], info['ProductName']) == (VERSION, VERSION + '.0', '指纹浏览器'), info
+            assert exe.read_bytes().count(b'PerMonitorV2') == 1 and b'asInvoker' in exe.read_bytes()
+            assert b'RELAY_TEST' not in exe.read_bytes() and 'FP_RELAY_TEST_CERT'.encode('utf-16-le') not in exe.read_bytes(), 'the test build was shipped'
+    print(f'PASS: the {len(files)} listed files are complete, ids and versions agree ({VERSION}), scripts have BOM and CRLF, and both programs build with '
+          'their version, manifest and icon')
 
 
 def file_version(path):
@@ -78,7 +86,7 @@ def file_version(path):
 
 def uninstall_entry():
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{{IDENTITY["guid"]}}}_is1') as key:
             return {winreg.EnumValue(key, i)[0]: winreg.EnumValue(key, i)[1] for i in range(winreg.QueryInfoKey(key)[1])}
     except FileNotFoundError:
         return None
@@ -118,10 +126,13 @@ def engine_check(target):
 
 
 def install_checks(setup):
-    assert uninstall_entry() is None, '指纹浏览器已经用安装程序装在这台电脑上：这个测试会改它的卸载信息，先卸载（环境数据默认保留）再跑'
     info = file_version(setup)
     assert info['ProductVersion'] == VERSION, (info, VERSION)
-    start_menu, desktop = folder('Programs') / '指纹浏览器.lnk', folder('Desktop') / '指纹浏览器.lnk'
+    if info['ProductName'] == TEST_NAME:
+        IDENTITY.update(name=TEST_NAME, guid=TEST_GUID)
+    assert info['ProductName'] == IDENTITY['name'], info
+    assert uninstall_entry() is None, '指纹浏览器已经用安装程序装在这台电脑上：这个测试会改它的卸载信息，请改用 -TestIdentity 编译的安装程序'
+    start_menu, desktop = folder('Programs') / f'{IDENTITY["name"]}.lnk', folder('Desktop') / '指纹浏览器.lnk'
     assert not start_menu.exists(), start_menu
     desktop_before = desktop.read_bytes() if desktop.exists() else None
     with tempfile.TemporaryDirectory(prefix='fp-setup 测试-', ignore_cleanup_errors=True) as d:
@@ -163,6 +174,10 @@ def install_checks(setup):
             deep = target / 'profiles/甲/data' / ('d' * 100) / ('e' * 100) / ('f' * 100)
             os.makedirs('\\\\?\\' + str(deep))
             Path('\\\\?\\' + str(deep / 'file')).write_bytes(b'x')
+            # The retired extension of 1.0, with what the browser wrote into it, and a folder of the user's own next to it
+            for rel in ('claude-privacy/manifest.json', 'claude-privacy/_metadata/generated_indexed_rulesets/_ruleset1', 'mine/keep.txt'):
+                (target / 'extensions' / rel).parent.mkdir(parents=True, exist_ok=True)
+                (target / 'extensions' / rel).write_bytes(b'x')
             data = snapshot(target / 'profiles')
             started = time.time()
             assert run(target) == 0, log.read_text('utf-8-sig')[-3000:]
@@ -170,6 +185,8 @@ def install_checks(setup):
             assert snapshot(target / 'profiles') == data and engine_check(target) == 'ok'
             for rel in app_files():
                 assert (target / rel).read_bytes() == (ROOT / rel).read_bytes(), rel
+            assert not (target / 'extensions/claude-privacy').exists() and (target / 'extensions/mine/keep.txt').is_file()
+            shutil.rmtree(target / 'extensions')
             engine = target / ENGINE
             patch = json.loads((ROOT / 'data/engine_privacy_150.json').read_text('utf-8'))
             listing = {f['path']: f['size'] for f in json.loads((ROOT / 'packaging/engine-files.json').read_text('utf-8'))['files']}
@@ -177,9 +194,9 @@ def install_checks(setup):
             assert have.pop('fp-engine.json') and have == listing, set(have.items()) ^ set(listing.items())
             assert hashlib.sha256((engine / 'chrome.dll').read_bytes()).hexdigest() == patch['resultSha256']
             assert sorted(p.name for p in target.iterdir()) == sorted(
-                {Path(f).parts[0] for f in app_files()} | {'FingerprintBrowser.exe', ENGINE, 'profiles', 'unins000.dat', 'unins000.exe'})
+                {Path(f).parts[0] for f in app_files()} | {*PROGRAMS, ENGINE, 'profiles', 'unins000.dat', 'unins000.exe'})
             entry = uninstall_entry()
-            assert (entry['DisplayName'], entry['DisplayVersion'], entry['InstallLocation'].rstrip('\\')) == ('指纹浏览器', VERSION, str(target)), entry
+            assert (entry['DisplayName'], entry['DisplayVersion'], entry['InstallLocation'].rstrip('\\')) == (IDENTITY['name'], VERSION, str(target)), entry
             assert entry['EstimatedSize'] > 400_000 and entry['DisplayIcon'] == str(target / 'FingerprintBrowser.exe'), entry
             assert start_menu.is_file() and (desktop.read_bytes() if desktop.exists() else None) == desktop_before
             print(f'PASS: a silent install ({took:.0f}s) puts exactly the listed files and the whole newest engine in place, registers the uninstaller and the '
@@ -205,6 +222,37 @@ def install_checks(setup):
             time.sleep(1)
             assert run(target) == 0 and small.read_bytes() == good and (target / 'fp.ps1').read_bytes() == (ROOT / 'fp.ps1').read_bytes()
             assert (profile / 'fingerprint.json').read_text('utf-8').startswith('{"seed": 4242')
+            # An environment with its own proxy is open: its relay is running (here: a process held before its first instruction)
+            relay = target / 'FingerprintProxy.exe'
+            shipped = relay.read_bytes()
+            held_relay = subprocess.Popen([str(relay)], creationflags=subprocess.CREATE_NO_WINDOW | 0x4)  # CREATE_SUSPENDED
+            assert run(target) == 0 and held_relay.poll() is None, log.read_text('utf-8-sig')[-3000:]
+            aside = list(target.glob('FingerprintProxy.old-*.exe'))
+            assert len(aside) == 1 and aside[0].read_bytes() == relay.read_bytes() == shipped, aside
+            held_relay.kill()
+            held_relay.wait(10)
+            assert run(target) == 0 and not list(target.glob('FingerprintProxy.old-*.exe')) and relay.read_bytes() == shipped
+            # The upgrade fails after the new relay was put in place: the old one comes back, in use or not. 1.0 needs its extension to start
+            relay.write_bytes(shipped + b'old')
+            extension = target / 'extensions/claude-privacy/manifest.json'
+            extension.parent.mkdir(parents=True)
+            extension.write_bytes(b'x')
+            for in_use in (False, True):
+                held_relay = subprocess.Popen([str(relay)], creationflags=subprocess.CREATE_NO_WINDOW | 0x4) if in_use else None
+                held = Locked(target / 'ui/js/util.js')
+                try:
+                    code = run(target)
+                finally:
+                    held.close()
+                assert code == 5 and relay.read_bytes() == shipped + b'old' and not list(target.glob('FingerprintProxy.old-*.exe')), (code, log.read_text('utf-8-sig')[-2000:])
+                assert extension.is_file(), 'removed before the new version was in place'
+                if held_relay:
+                    assert held_relay.poll() is None
+                    held_relay.kill()
+                    held_relay.wait(10)
+            assert run(target) == 0 and relay.read_bytes() == shipped and not (target / 'extensions').exists() and not list(target.glob('FingerprintProxy.old-*.exe'))
+            print('PASS: a relay that is in use is moved aside during an upgrade, keeps running, and is cleaned up by the next one; when the upgrade fails, the old '
+                  'relay and what 1.0 needs to start are still there')
             print('PASS: an upgrade skips the same engine while a browser is using it, refuses (exit 7, nothing changed) to replace a different engine in '
                   'use, and repairs it once the browser is closed')
 
@@ -240,11 +288,18 @@ def install_checks(setup):
 
             # ---------- uninstall ----------
             shutil.rmtree(target / 'ui-data', ignore_errors=True)
-            # What the program itself leaves in its folders: the browser's ruleset cache, its log, an interrupted engine build
-            for rel in ('extensions/claude-privacy/_metadata/generated_indexed_rulesets/_ruleset1', f'{ENGINE}/debug.log', f'{ENGINE}.partial-77/chrome.dll'):
+            # What the program itself leaves in its folders: the browser's log, an interrupted engine build
+            for rel in (f'{ENGINE}/debug.log', f'{ENGINE}.partial-77/chrome.dll'):
                 (target / rel).parent.mkdir(parents=True, exist_ok=True)
                 (target / rel).write_bytes(b'left by the program')
+            # The browser has just been closed, its relay takes a few more seconds to leave: the uninstaller waits for it
+            from test_relay import Proxy, Relay, settings  # needs the cryptography package
+            leaving = Relay(target / 'FingerprintProxy.exe', 'serve', settings(f'http://127.0.0.1:{Proxy("http", {}, mode="silent").port}'), data=profile / 'data')
+            time.sleep(1)
+            assert leaving.process.poll() is None
+            threading.Timer(4, leaving.process.kill).start()
             assert uninstall() == 0 and uninstall_entry() is None and not start_menu.exists()
+            leaving.close()
             assert [p.name for p in target.iterdir()] == ['profiles'], [p.name for p in target.iterdir()]
             assert jar.read_bytes() == b'stands for the browser data' and Path('\\\\?\\' + str(deep / 'file')).exists(), 'the profile data was touched'
             assert run(target) == 0 and (profile / 'fingerprint.json').is_file()

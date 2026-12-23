@@ -130,6 +130,37 @@
   }
   const langLabel = (l) => LANGS[l] || l;
 
+  /** 两个时区全年里有没有不同的时候：比冬天和夏天的偏移（America/Toronto 和 America/New_York 算相同，凤凰城和丹佛不同） */
+  function zonesDiffer(a, b) {
+    const year = new Date().getUTCFullYear();
+    return [0, 6].some((month) => { const d = new Date(Date.UTC(year, month, 1)); return utcOffset(a, d) !== utcOffset(b, d); });
+  }
+
+  // ---------- 代理的出口（checkProxy 的结果、环境的 exit） ----------
+  let regions = null;
+  try { regions = new Intl.DisplayNames(['zh-CN'], { type: 'region' }); } catch { /* 只影响国家的中文名 */ }
+  /** 国家 / 地区代码（两个大写字母）的中文名，例如 US → 美国 */
+  function countryName(code) {
+    if (!/^[A-Z]{2}$/.test(String(code || ''))) return '';
+    try { return regions?.of(code) || code; } catch { return code; }
+  }
+  /** 出口的位置，例如“美国 纽约州 Newark”；什么都没有时为 '' */
+  const exitPlace = (x) => [countryName(x?.country), x?.region && x.region !== x.city ? x.region : '', x?.city].filter(Boolean).join(' ');
+  // 各国 / 地区的浏览器最常见的语言：语言 → 国家代码。只收内核有语言包的语言
+  const LANG_COUNTRIES = {
+    en: 'US GB CA AU NZ IE SG IN ZA PH NG KE GH PK LK JM TT MT', zh: 'CN TW HK', ja: 'JP', ko: 'KR', de: 'DE AT CH LI', fr: 'FR BE LU MC CI SN CM',
+    es: 'ES MX AR CL CO PE VE EC UY PY BO CR PA DO GT HN NI SV PR CU', pt: 'BR PT AO MZ', it: 'IT SM', nl: 'NL', ru: 'RU BY KZ KG', uk: 'UA', pl: 'PL', cs: 'CZ', sk: 'SK',
+    hu: 'HU', ro: 'RO MD', bg: 'BG', el: 'GR CY', tr: 'TR', he: 'IL', ar: 'SA AE EG IQ JO KW LB QA BH OM MA DZ TN LY YE', th: 'TH', vi: 'VN', id: 'ID', ms: 'MY', sv: 'SE',
+    nb: 'NO', da: 'DK', fi: 'FI', et: 'EE', lv: 'LV', lt: 'LT', hr: 'HR', sr: 'RS', sl: 'SI', bn: 'BD',
+  };
+  const COUNTRY_LANG = new Map(Object.entries(LANG_COUNTRIES).flatMap(([lang, list]) => list.split(' ').map((c) => [c, `${lang}-${c}`])));
+  COUNTRY_LANG.set('MO', 'zh-HK');
+  /** 出口所在国家 / 地区最常见的语言；不知道、或内核没有它的语言包时为 '' */
+  function langOfCountry(code, locales = FP.state?.choices?.locales) {
+    const lang = COUNTRY_LANG.get(code) || '';
+    return lang && !FP.rules.lang(lang, locales) ? lang : '';
+  }
+
   const rtf = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' });
   /** 相对时间；没有时间戳（null = 未知）时返回 '—' */
   function relTime(ts) {
@@ -295,10 +326,22 @@
    *   fullVersion   'engine' | 'seed'（缺失 = seed）
    *   brandVersion  传给 --fingerprint-brand-version 的值：只有 fullVersion 为 engine 且品牌为 Chrome 时有，取不到内核版本时为 null
    *   localProxy    有效的本机代理地址，没有为 ''；proxyPort 为它的端口或 null
-   *   requireProxy  没有本机代理且 requireProxy 为 true
-   *   network       'local'（本机代理）| 'require'（没有系统代理就不打开）| 'system'（跟随系统）
+   *   remote        自己的代理 { url, scheme, host, port, user, key }，没有（或地址无效）时为 null；key 相同就是同一个代理的同一个账号
+   *   requireProxy  没有自己的代理、也没有本机代理，且 requireProxy 为 true
+   *   network       'remote'（自己的代理）| 'local'（本机代理）| 'require'（没有系统代理就不打开）| 'system'（跟随系统）
    *   group / note  分组（去首尾空白）与备注，没有为 ''
    */
+  /** 环境自己的代理；没有、或地址无效时为 null */
+  function remoteOf(p) {
+    const r = FP.rules.parseRemoteProxy(p?.remoteProxy);
+    if (!r) return null;
+    const user = typeof p.remoteProxyUser === 'string' ? p.remoteProxyUser : '';
+    return { url: p.remoteProxy, ...r, user, key: `${p.remoteProxy.toLowerCase()}|${user}` };
+  }
+  const PROXY_LABEL = { http: 'HTTP', https: 'HTTPS', socks5: 'SOCKS5' };
+  /** 代理的简称，例如“SOCKS5 gate.example.com:7000” */
+  const proxyLabel = (r) => (r ? `${PROXY_LABEL[r.scheme]} ${r.host}:${r.port}` : '');
+
   function effective(p, overview, engines) {
     p = p || {};
     const d = p.derived || {};
@@ -310,6 +353,7 @@
     const gpu = p.gpu === 'real' ? 'real' : 'seed';
     const fullVersion = p.fullVersion === 'engine' ? 'engine' : 'seed';
     const proxy = FP.rules.parseLocalProxy(p.localProxy);
+    const remote = remoteOf(p);
     return {
       platform,
       brand,
@@ -325,8 +369,9 @@
       brandVersion: fullVersion === 'engine' && brand === 'Chrome' ? engine?.version || null : null,
       localProxy: proxy ? p.localProxy : '',
       proxyPort: proxy ? proxy.port : null,
-      requireProxy: !proxy && p.requireProxy === true,
-      network: proxy ? 'local' : p.requireProxy === true ? 'require' : 'system',
+      remote,
+      requireProxy: !remote && !proxy && p.requireProxy === true,
+      network: remote ? 'remote' : proxy ? 'local' : p.requireProxy === true ? 'require' : 'system',
       group: typeof p.group === 'string' ? p.group.trim() : '',
       note: typeof p.note === 'string' ? p.note : '',
     };
@@ -350,7 +395,8 @@
    * 与 fp.ps1 组装启动参数的规则一致（只用于预览和复制，不会执行）。路径取自 overview.installDir / profilesDir；
    * engines 为 listEngines() 的结果，省略时取 FP.state.engines（只影响固定内核的版本号）。
    * 新字段：gpu 为 real 时在唯一的 --disable-spoofing 值末尾加 gpu；fullVersion 为 engine 且品牌为 Chrome 时
-   * 紧跟 --fingerprint-brand 传 --fingerprint-brand-version=<内核版本>；有 localProxy 时在 --load-extension 之前传 --proxy-server。
+   * 紧跟 --fingerprint-brand 传 --fingerprint-brand-version=<内核版本>；有 localProxy 时最后传 --proxy-server；有自己的
+   * 代理时 --proxy-server 是本机转发程序的地址，端口在打开时才分配（账号密码从不出现在参数里）。
    * 没有这些字段的已有环境，参数与以前逐字节相同。
    */
   function launchArgs(p, overview, engines) {
@@ -383,7 +429,7 @@
       a.push(`--lang=${lang}`, `--accept-lang=${primary !== lang ? `${lang},${primary}` : lang}`);
     }
     if (typeof p.localProxy === 'string' && p.localProxy) a.push(`--proxy-server=${p.localProxy}`);
-    a.push(`--load-extension="${install}\\extensions\\claude-privacy"`);
+    if (typeof p.remoteProxy === 'string' && p.remoteProxy) a.push('--proxy-server=socks5://127.0.0.1:<打开时分配>');
     return a;
   }
 
@@ -492,7 +538,7 @@
     }
     return c.map;
   }
-  // 本机代理端口相同的环境：端口 → 环境名
+  // 出口相同的环境：本机代理端口，或自己的代理的 key（地址 + 账号）→ 环境名
   const proxyCache = new WeakMap();
   function proxyIndex(all) {
     if (!Array.isArray(all)) return new Map();
@@ -500,9 +546,9 @@
     if (!c || c.length !== all.length) {
       const map = new Map();
       for (const o of all) {
-        const port = FP.rules.parseLocalProxy(o?.localProxy)?.port;
-        if (!port) continue;
-        if (map.has(port)) map.get(port).push(o.name); else map.set(port, [o.name]);
+        const key = remoteOf(o)?.key || FP.rules.parseLocalProxy(o?.localProxy)?.port;
+        if (!key) continue;
+        if (map.has(key)) map.get(key).push(o.name); else map.set(key, [o.name]);
       }
       c = { length: all.length, map };
       proxyCache.set(all, c);
@@ -511,19 +557,19 @@
   }
 
   const FIELD_LABEL = { brand: '品牌（brand）', gpu: 'WebGL 显卡（gpu）', fullVersion: '完整版本号（fullVersion）',
-    localProxy: '本机代理（localProxy）', requireProxy: '没有代理就不打开（requireProxy）', engine: '内核（engine）' };
+    localProxy: '本机代理（localProxy）', remoteProxy: '代理地址（remoteProxy）', remoteProxyUser: '代理账号（remoteProxyUser）', requireProxy: '没有代理就不打开（requireProxy）', engine: '内核（engine）' };
   const shown = (v) => { const s = typeof v === 'string' ? v : JSON.stringify(v); return s.length > 40 ? `${s.slice(0, 40)}…` : s; };
   const CJK = { zh: '中文', ja: '日文', ko: '韩文' };
 
   /**
    * 环境的提醒：[{ kind, level: 'warn' | 'info', tag?, title, text, field?, with? }]，tag 是列表里的短标签。
-   *   warn：'config'（配置文件读不了）、'seed'（种子无效）、'invalid'（品牌 / gpu / fullVersion / localProxy / requireProxy / engine
-   *         的值无效，启动器会拒绝打开）、'region'（时区或语言不在内核名单里，field 为 timezone | lang）、'twin'（文字参数重复）、
+   *   warn：'config'（配置文件读不了）、'seed'（种子无效）、'invalid'（品牌 / gpu / fullVersion / localProxy / remoteProxy /
+   *         remoteProxyUser / requireProxy / engine 的值无效，或两种代理同时设了，启动器会拒绝打开）、'exit'（时区与代理出口所在地不符）、'region'（时区或语言不在内核名单里，field 为 timezone | lang）、'twin'（文字参数重复）、
    *         'platform'（macOS / Linux 伪装可被识破，或平台值无效）、'gpu'（WebGL 档案与本机显卡厂商不同；双显卡时可能不同）、
    *         'brand'（内核不识别的品牌）、'engine'（固定的内核没有安装、构建清单不符或取不到版本，启动器会拒绝打开；
    *         FP.state.engines 读到后才检查是否安装。固定到原版内核时 Canvas 伪装已禁用，启动器每次打开都提醒）、
    *         'cpu'（保存的 CPU 线程数超过本机，启动器每次打开都提醒）
-   *   info：'gpu'（WebGL 按种子档案）、'brand'（Edge 无法复现的部分）、'proxy'（与其他环境共用本机代理端口）、
+   *   info：'gpu'（WebGL 按种子档案）、'brand'（Edge 无法复现的部分）、'proxy'（与其他环境共用本机代理端口或同一个代理账号）、
    *         'cjk'（语言与本机界面语言同为中 / 日 / 韩文，语言包字体被内核隐藏）、'noise'（噪声模式）
    * overview 省略时取 FP.state.overview；choices（getChoices 的结果）省略时取 FP.state.choices，还没读到时不检查名单。
    */
@@ -567,7 +613,9 @@
     // 新字段的值无效：启动器拒绝打开
     const bad = [];
     if (r.brandChars(p.brand)) bad.push('brand');
-    for (const k of ['fullVersion', 'localProxy', 'requireProxy', 'engine']) if (r[k](p[k])) bad.push(k);
+    for (const k of ['fullVersion', 'localProxy', 'remoteProxy', 'remoteProxyUser', 'requireProxy', 'engine']) {
+      if (r[k](p[k]) && !(k === 'remoteProxyUser' && !p.remoteProxy)) bad.push(k); // 没有代理地址时，留下的账号启动器不看
+    }
     if (p.gpu != null && r.gpu(p.gpu)) bad.push('gpu');
     for (const k of bad) {
       out.push({ kind: 'invalid', field: k, level: 'warn', tag: '配置无效', title: `${FIELD_LABEL[k]}的值无效：${shown(p[k])}`,
@@ -576,6 +624,21 @@
     if (p.gpu === 'real' && (platform === 'macos' || platform === 'linux')) {
       out.push({ kind: 'invalid', field: 'gpu', level: 'warn', tag: '配置无效', title: 'macOS / Linux 环境不能用真实显卡',
         text: '配置里 gpu 是 real，启动器会拒绝打开；请在编辑页改为按种子档案。' });
+    }
+
+    const remote = remoteOf(p);
+    if (remote && p.localProxy) {
+      out.push({ kind: 'invalid', field: 'remoteProxy', level: 'warn', tag: '配置无效', title: '同时设了自己的代理和本机代理端口',
+        text: '只能用一个，启动器会拒绝打开；请在编辑页重新选择出口。' });
+    } else if (remote && p.hasRemoteProxyPassword && !remote.user) {
+      out.push({ kind: 'invalid', field: 'remoteProxyUser', level: 'warn', tag: '配置无效', title: '有代理密码但没有账号',
+        text: '启动器会拒绝打开；请在编辑页重新填写代理的账号密码。' });
+    }
+    // 时区和代理出口对不上（检测过代理才知道出口在哪）
+    const exit = p.exit;
+    if (exit?.timezone && !r.timezone(p.timezone) && utcOffset(exit.timezone) && zonesDiffer(p.timezone, exit.timezone)) {
+      out.push({ kind: 'exit', level: 'warn', tag: '时区不符', title: `时区与代理出口不符：环境是${city(p.timezone)}，出口在${exitPlace(exit) || city(exit.timezone)}`,
+        text: `上次检测时出口 IP 是 ${exit.ip}（${exit.timezone}）。网站会拿 IP 所在地和浏览器时区比对；可以用「检测代理」一键改成出口的时区。` });
     }
 
     const text = textParams(p, overview);
@@ -634,8 +697,15 @@
         text: '效果等同不指定品牌（Opera、Vivaldi 也是），其他名字还会在 UA 末尾多出一段；请在编辑页改成 Chrome、Edge 或不指定。' });
     }
 
-    // 本机代理端口和其他环境相同
-    const port = r.parseLocalProxy(p.localProxy)?.port;
+    // 与其他环境用同一个代理账号，或同一个本机代理端口
+    if (remote) {
+      const other = (proxyIndex(all).get(remote.key) || []).find((n) => n !== p.name);
+      if (other) {
+        out.push({ kind: 'proxy', level: 'info', tag: '共用出口', with: other, title: `与「${other}」用同一个代理${remote.user ? '账号' : ''}`,
+          text: '两个环境的出口很可能相同，网站看到的是同一个 IP。要分开时，给它们各用一个代理，或在账号里用不同的会话（session）。' });
+      }
+    }
+    const port = remote ? 0 : r.parseLocalProxy(p.localProxy)?.port;
     if (port) {
       const other = (proxyIndex(all).get(port) || []).find((n) => n !== p.name);
       if (other) {
@@ -707,7 +777,7 @@
   };
 
   Object.assign(FP, {
-    esc, num, num2, city, langLabel, localTime, utcOffset, relTime, debounce,
+    esc, num, num2, city, langLabel, localTime, utcOffset, relTime, debounce, zonesDiffer, countryName, exitPlace, langOfCountry, remoteOf, proxyLabel, PROXY_LABEL,
     effective, textParams, launchArgs, networkCover, directRisk, networkWarnings, requireProxyBlock, notices, isNatural,
     resolveEngine, engineLabel, gpuProfile, gpuLabel, gpuVendorOf, hostGpus, gpuMatch, loadChoices, loadEngines,
     TIMEZONES, TZ_PRESETS, LANGS, PLATFORM, ENGINES, CROSS_TELLS, GPU_VENDORS: VENDOR,

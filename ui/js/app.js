@@ -19,7 +19,7 @@
     { id: 'render', label: '文字渲染', cls: 'col-render', w: 96 },
     { id: 'group', label: '分组', cls: 'col-group', w: 104 },
     { id: 'note', label: '备注', cls: 'col-note', w: 180 },
-    { id: 'network', label: '网络', cls: 'col-network', w: 112 },
+    { id: 'network', label: '网络', cls: 'col-network', w: 176 },
     { id: 'engine', label: '内核', cls: 'col-engine', w: 120 },
     { id: 'created', label: '创建时间', cls: 'col-created', sort: 'created', w: 132 },
     { id: 'last', label: '最近打开', cls: 'col-last', sort: 'recent', w: 96 },
@@ -27,14 +27,14 @@
   const DEFAULT_COLUMNS = ['platform', 'region', 'hw', 'render'];
   const SORTS = [['seq', '创建顺序'], ['name', '名称'], ['created', '创建时间'], ['recent', '最近打开']];
   const FILTERS = [['all', '全部'], ['running', '运行中'], ['idle', '未运行'], ['attention', '需注意']];
-  const TAG_TEXT = { twin: '参数重复', platform: '跨平台', seed: '种子无效', config: '配置损坏' };
+  const TAG_TEXT = { twin: '参数重复', exit: '时区不符', platform: '跨平台', seed: '种子无效', config: '配置损坏' };
   // 一行只显示一个提醒标签（其余的算进「+N」）：按启动器会不会拒绝打开排先后
-  const TAG_ORDER = ['config', 'seed', 'region', 'invalid', 'engine', 'twin', 'cpu', 'platform', 'gpu', 'brand'];
+  const TAG_ORDER = ['config', 'seed', 'region', 'invalid', 'engine', 'exit', 'twin', 'cpu', 'platform', 'gpu', 'brand'];
   // 分组筛选：ALL_GROUPS = 不按分组筛选，'' = 未分组
   const ALL_GROUPS = '*';
   // 内核的短名（列表列宽有限）
   const ENGINE_SHORT = { 'chromium-privacy-150': '隐私 150', 'chromium-canvas-font-fixed-150': 'Canvas+CJK 150', 'chromium-canvas-fixed-150': 'Canvas 150', chromium: '原版' };
-  const NET_TEXT = { system: '跟随系统', require: '必须有代理', local: '本机代理' };
+  const NET_TEXT = { system: '跟随系统', require: '必须有代理', local: '本机代理', remote: '自己的代理' };
   const IMPORT_MAX = 60 * 1024;
   const POLL_MS = 5000;
   const NOTIFY_MAX = 3;
@@ -86,7 +86,7 @@
   const lower = (v) => (typeof v === 'string' ? v.toLowerCase() : '');
   const fallbackEffective = (p) => ({ platform: lower(p.platform), brand: p.brand || '', hardwareConcurrency: null, textContrast: null, textGamma: null,
     natural: false, memory: null, engine: null, gpu: p.gpu === 'real' ? 'real' : 'seed', webgl: null, fullVersion: p.fullVersion === 'engine' ? 'engine' : 'seed',
-    brandVersion: null, localProxy: '', proxyPort: null, requireProxy: false, network: 'system', group: typeof p.group === 'string' ? p.group.trim() : '', note: '' });
+    brandVersion: null, localProxy: '', proxyPort: null, remote: null, requireProxy: false, network: 'system', group: typeof p.group === 'string' ? p.group.trim() : '', note: '' });
   const groupOf = (p) => (typeof p.group === 'string' ? p.group.trim() : '');
   let memo = null;
   function derived() {
@@ -267,9 +267,10 @@
   const groupLabel = (g) => (g === ALL_GROUPS ? '全部分组' : g === '' ? '未分组' : g);
 
   function matches(p, q) {
-    // 名称、时区、语言、分组、备注都按子串（纯数字也一样，例如分组「2024」、备注里的账号）；
+    // 名称、时区、语言、分组、备注、代理主机和出口 IP 都按子串（纯数字也一样，例如分组「2024」、备注里的账号）；
     // 种子只在纯数字且至少 4 位时按子串（否则一个数字会命中几乎所有环境）
-    if ([p.name, p.timezone, FP.city(p.timezone), p.lang, FP.langLabel(p.lang), groupOf(p), typeof p.note === 'string' ? p.note : '']
+    if ([p.name, p.timezone, FP.city(p.timezone), p.lang, FP.langLabel(p.lang), groupOf(p), typeof p.note === 'string' ? p.note : '',
+      FP.remoteOf(p)?.host, p.exit?.ip, FP.countryName(p.exit?.country)]
       .some((v) => String(v ?? '').toLowerCase().includes(q))) return true;
     return /^\d{4,}$/.test(q) && String(p.seed ?? '').includes(q);
   }
@@ -517,12 +518,13 @@
     if (col.id === 'region' && p.timezone) title = `${p.timezone} · ${p.lang || '—'}`;
     else if (col.id === 'group' && e.group) title = e.group;
     else if (col.id === 'note' && e.note) title = e.note;
-    else if (col.id === 'network') title = e.network === 'local' ? `本机代理 ${e.localProxy}` : e.network === 'require' ? '跟随系统代理 / TUN；没有检测到代理就不打开' : '跟随系统代理 / TUN';
+    else if (col.id === 'network') title = e.network === 'remote' ? `${e.remote.url}${e.remote.user ? `\n账号：${e.remote.user}` : ''}${p.exit ? `\n出口：${p.exit.ip} ${FP.exitPlace(p.exit)}（${FP.relTime(p.exit.checkedAt)}检测）` : ''}`
+      : e.network === 'local' ? `本机代理 ${e.localProxy}` : e.network === 'require' ? '跟随系统代理 / TUN；没有检测到代理就不打开' : '跟随系统代理 / TUN';
     else if (col.id === 'engine' && e.engine) title = `${e.engine.pinned ? '固定' : '自动'}：${e.engine.label}${e.engine.version ? ` ${e.engine.version}` : ''}`;
     else if (col.id === 'last' && typeof p.lastLaunched === 'number') title = `${new Date(p.lastLaunched).toLocaleString('zh-CN')}${p.lastEngine ? ` · ${FP.engineLabel(p.lastEngine)}` : ''}`;
     return `<td class="${col.cls}"${title ? ` title="${esc(title)}"` : ''}>${cellFor(col, p, e)}</td>`;
   }
-  /** 本机代理端口和其他环境相同（共用出口） */
+  /** 本机代理端口、或代理账号和其他环境相同（共用出口） */
   const sharedPort = (p) => noticesOf(p).some((n) => n.kind === 'proxy');
 
   function cellFor(col, p, e) {
@@ -551,6 +553,10 @@
         // 只显示第一行，悬停看全文
         return e.note ? `<span class="cell-weak">${esc(e.note.split('\n').find((l) => l.trim()) || '')}</span>` : '<span class="cell-weak">—</span>';
       case 'network':
+        if (e.network === 'remote') {
+          const text = FP.proxyLabel(e.remote);
+          return sharedPort(p) ? `<span class="tag tag--warn" title="与其他环境用同一个代理账号">${esc(text)}</span>` : `<span class="num">${esc(text)}</span>`;
+        }
         if (e.network === 'local') {
           const proxy = FP.rules.parseLocalProxy(e.localProxy);
           const text = `${proxy.scheme === 'socks5' ? 'SOCKS5' : 'HTTP'} :${proxy.port}`;
@@ -609,13 +615,21 @@
     if (e.webgl) return `按种子：${esc(e.webgl.label)}`;
     return e.platform === 'linux' ? '按种子（Linux 不伪装，报本机显卡）' : '按种子';
   }
-  /** 网络：跟随系统 / 本机代理 X（共用时注明）/ 没有代理就不打开 */
+  /** 网络：自己的代理、本机代理（共用时注明）/ 跟随系统 / 没有代理就不打开 */
   function networkText(p, e) {
-    if (e.network === 'local') {
-      const shared = noticesOf(p).find((n) => n.kind === 'proxy');
-      return `本机代理 <span class="num">${esc(e.localProxy)}</span>${shared ? `<br><span class="fwarn">与「${esc(shared.with)}」共用出口</span>` : ''}`;
+    const shared = noticesOf(p).find((n) => n.kind === 'proxy');
+    if (e.network === 'remote') {
+      return `<span class="num">${esc(FP.proxyLabel(e.remote))}</span>${e.remote.user ? `<br><span class="weak small">${esc(e.remote.user)}</span>` : ''}${
+        shared ? `<br><span class="fwarn">与「${esc(shared.with)}」用同一个代理账号</span>` : ''}`;
     }
+    if (e.network === 'local') return `本机代理 <span class="num">${esc(e.localProxy)}</span>${shared ? `<br><span class="fwarn">与「${esc(shared.with)}」共用出口</span>` : ''}`;
     return e.network === 'require' ? '跟随系统代理 / TUN<br><span class="weak">没有检测到代理就不打开</span>' : '跟随系统代理 / TUN';
+  }
+  /** 上次检测代理看到的出口；没检测过时给个「检测」按钮 */
+  function exitText(p) {
+    const x = p.exit;
+    const btn = `<button class="link-btn" data-action="check-proxy" data-name="${esc(p.name)}">${x ? '重新检测' : '检测'}</button>`;
+    return x ? `<span class="num">${esc(x.ip)}</span> ${esc(FP.exitPlace(x))}<br><span class="weak small">${esc(FP.relTime(x.checkedAt))}检测的</span> ${btn}` : `<span class="weak">还没检测过</span> ${btn}`;
   }
   /** 内核：自动（当前 X）/ 固定到 X；固定的内核没装时注明 */
   function engineText(e) {
@@ -685,6 +699,7 @@
         <dt>时区</dt><dd>${tz}</dd><dt>当地时间</dt><dd class="num">${clock}</dd><dt>语言</dt><dd>${lang}</dd></dl></section>
       <section class="pgroup"><h3 class="pgroup__title">网络与内核</h3><dl class="kv">
         <dt>网络</dt><dd>${networkText(p, e)}</dd>
+        ${FP.proxy.hasProxy(p) ? `<dt>出口</dt><dd>${exitText(p)}</dd>` : ''}
         <dt>内核</dt><dd>${engineText(e)}</dd>
         <dt>上次使用</dt><dd>${lastText(p, e)}</dd></dl></section>
       <section class="pgroup"><h3 class="pgroup__title">渲染与硬件</h3><dl class="kv">
@@ -713,7 +728,7 @@
       <div class="pane-actions">
         <button class="btn btn--accent" data-action="launch-selected"${n ? '' : ' disabled'}>${icon('play')}${n ? `打开 ${n} 个` : '都在运行'}</button>
         ${k ? `<button class="btn" data-action="close-selected">${icon('stop')}关闭 ${k} 个</button>` : ''}
-        <button class="btn" data-action="set-group-selected">${icon('tag')}设置分组…</button>
+        <button class="btn" data-action="set-proxy-selected">${icon('vpn')}设置代理…</button>
         <button class="btn btn--icon" data-action="pane-multi-more" title="更多操作" aria-label="更多操作" aria-haspopup="menu" aria-expanded="false">${icon('more')}</button>
       </div>
       <section class="pgroup"><h3 class="pgroup__title">已选的环境</h3><ul class="pane-list">
@@ -968,6 +983,7 @@
       return;
     }
     const from = state.page === 'edit' ? state.edit?.name : null;
+    if (state.page === 'edit' && page !== 'edit') FP.editor.leave();
     state.page = page;
     if (page !== 'edit') state.edit = null;
     renderPage();
@@ -1143,6 +1159,8 @@
       + (withOpen ? menuItem('launch', 'play', '打开', { attrs: a, disabled: !!busy || !!p.configError, key: 'Enter' })
         + menuItem('edit', 'edit', '编辑', { attrs: a, disabled: !!block, key: 'F2' }) : '')
       + menuItem('check-profile', 'health', '体检', { attrs: a, disabled: !!busy || !!p.configError, title: '用这个环境打开离线体检页，核对指纹是否与配置一致' })
+      + SEP + menuItem('set-proxy', 'vpn', '设置代理…', { attrs: a, disabled: !!busy || !!p.configError })
+      + (FP.proxy.hasProxy(p) ? menuItem('check-proxy', 'world', '检测代理', { attrs: a, title: '经它的代理看出口 IP、位置和时区' }) : '')
       + SEP + menuItem('copy-args', 'copy', '复制启动参数', { attrs: a })
       + menuItem('open-folder', 'folder', '打开文件夹', { attrs: a })
       + SEP + menuItem('rename', 'rename', '重命名…', { attrs: a, disabled: !!busy })
@@ -1157,8 +1175,10 @@
     const n = launchable(sel).length, k = closable(sel).length, r = recyclable(sel).length;
     return (withMain ? menuItem('launch-selected', 'play', n ? `打开 ${n} 个环境` : '选中的环境都在运行', { disabled: !n, key: 'Enter' })
         + (k ? menuItem('close-selected', 'stop', `关闭 ${k} 个环境`) : '') + SEP : '')
-      + menuItem('copy-selected-args', 'copy', `复制 ${sel.length} 个环境的启动参数`)
-      + (withMain ? menuItem('set-group-selected', 'tag', '设置分组…') : '')
+      + menuItem('set-group-selected', 'tag', '设置分组…')
+      + (withMain ? menuItem('set-proxy-selected', 'vpn', '设置代理…') : '')
+      + (sel.some((x) => FP.proxy.hasProxy(byName(x))) ? menuItem('check-proxy-selected', 'world', '检测代理') : '')
+      + SEP + menuItem('copy-selected-args', 'copy', `复制 ${sel.length} 个环境的启动参数`)
       + menuItem('export-selected', 'export', '导出选中的配置')
       + SEP + menuItem('recycle-selected', 'recycle', r ? `把 ${r} 个移到回收站…` : '移到回收站…', { disabled: !r, key: 'Delete' })
       + SEP + menuItem('clear-selection', 'clearSelection', '取消选择');
@@ -1222,6 +1242,7 @@
     const fromMenu = menuAnchor && $('#popover-root').contains(active) ? menuAnchor
       : (!active || active === document.body) && menuClosed && performance.now() - menuClosed.at < 1000 ? menuClosed.anchor : null;
     const last = fromMenu || active;
+    const lastInfo = focusInfo(last); // 背后的列表在对话框开着时重画过：按同一个控件或同一行找回来
     closeMenu();
     return new Promise((resolve) => {
       const root = $('#dialog-root');
@@ -1251,7 +1272,7 @@
         root.innerHTML = '';
         root.onclick = null;
         document.removeEventListener('keydown', onKey, true);
-        if (last && last !== document.body && last.isConnected) last.focus({ preventScroll: true });
+        if (last && last !== document.body) { if (last.isConnected) last.focus({ preventScroll: true }); else restoreFocus(lastInfo); }
         resolve(result);
       };
       /** 运行 primary / secondary 的处理：期间禁用控件，返回 false 时留着 */
@@ -1312,7 +1333,7 @@
       };
       self.close = () => finish({ action: 'close' });
       self.root = root;
-      self.update = (patch) => { self.opts = { ...self.opts, ...patch }; paint(); };
+      self.update = (patch) => { self.opts = { ...self.opts, ...patch }; paint(); root.firstElementChild.classList.add('is-update'); };
       self.setBusy = (on) => {
         self.busy = on;
         $$('.dialog button, .dialog input, .dialog select, .dialog textarea', root).forEach((el) => {
@@ -1491,7 +1512,7 @@
         <div class="field field--span"><span class="field__label">完整版本号</span><div class="radio-row">
           ${radio('bc-fv', 'engine', '与内核一致（推荐）', true)}${radio('bc-fv', 'seed', '按种子', false)}</div><div class="ferr" data-err="fullVersion"></div></div>
       </div>
-      <p class="fhint">每个环境用随机种子；CPU 线程和文字渲染参数按种子生成，并避开其他环境在用的值。本机代理端口要逐个环境设置（共用一个端口等于共用出口）。</p>
+      <p class="fhint">每个环境用随机种子；CPU 线程和文字渲染参数按种子生成，并避开其他环境在用的值。创建后会选中它们，可以接着用「设置代理…」一次给每个环境分一个代理。</p>
       <div class="ferr" data-err="_" role="alert"></div>`;
     const sync = (dlg, showAll = true) => {
       const root = dlg.root;
@@ -1601,7 +1622,9 @@
   function importResultHtml(r) {
     const created = r.created || [], skipped = r.skipped || [], failed = r.failed || [];
     const sec = (title, items) => (items.length ? `<section class="dlg-result"><h3 class="dlg-result__title">${esc(title)}（${items.length}）</h3><ul class="dlg-names">${items.join('')}</ul></section>` : '');
+    const login = created.filter((p) => FP.remoteOf(p)).length;
     return `<p>已创建 ${created.length} 个${skipped.length ? `，跳过 ${skipped.length} 个` : ''}${failed.length ? `，${failed.length} 个失败` : ''}。</p>
+      ${login ? `<p>其中 ${login} 个有自己的代理：文件里没有账号密码，要账号密码的请重新填写（选中后用「设置代理…」）。</p>` : ''}
       ${sec('已创建', created.map((p) => `<li>${esc(p.name)}</li>`))}
       ${sec('已跳过：与现有环境重名', skipped.map((n) => `<li>${esc(n)}</li>`))}
       ${sec('失败', failed.map((f) => `<li><b>${esc(f.name)}</b>：${esc(f.message)}</li>`))}`;
@@ -1863,7 +1886,7 @@
   }
   /**
    * 克隆沿用的设置（与编辑页的克隆预填相同）：平台、品牌、时区、语言、Canvas、WebGL 显卡、完整版本号、内存、分组、备注和
-   * 「没有检测到代理就不打开」；种子、CPU、文字参数重新生成，本机代理和固定内核不沿用。原环境设了本机代理（不论地址是否有效），
+   * 「没有检测到代理就不打开」；种子、CPU、文字参数重新生成，自己的代理、本机代理和固定内核不沿用。原环境设了代理（不论地址是否有效），
    * 或 requireProxy 不是 false（包括写坏的值）时，副本跟随系统代理、但没有检测到代理就不打开，不会悄悄变成可能直连。
    * 启动器不认的品牌按不指定（效果相同），无效的值不带；没保存（或写坏了）WebGL 显卡、完整版本号的旧环境，副本用新建默认值
    * （真实显卡、与内核一致），提示里照实说明（cloneHint）。
@@ -1883,7 +1906,7 @@
     if (p.deviceMemory != null && Number.isFinite(mem) && mem >= 0.25 && mem <= 32) out.deviceMemory = mem;
     if (typeof p.group === 'string' && p.group.trim() && !R.group(p.group)) out.group = p.group.trim();
     if (typeof p.note === 'string' && p.note && !R.note(p.note)) out.note = p.note;
-    if ((p.localProxy != null && p.localProxy !== '') || (p.requireProxy != null && p.requireProxy !== false)) out.requireProxy = true;
+    if ((p.remoteProxy != null && p.remoteProxy !== '') || (p.localProxy != null && p.localProxy !== '') || (p.requireProxy != null && p.requireProxy !== false)) out.requireProxy = true;
     return out;
   }
   /** 克隆对话框的说明：照实列出沿用的设置；用了新建默认值、改成“没有检测到代理就不打开”的单独说明 */
@@ -1894,12 +1917,14 @@
     if ('gpu' in fields || cross) kept.push('WebGL 显卡'); else { missing.push('WebGL 显卡'); defaults.push('真实显卡'); }
     if ('fullVersion' in fields) kept.push('完整版本号'); else { missing.push('完整版本号'); defaults.push('与内核一致'); }
     kept.push('内存', '分组', '备注');
-    let text = `沿用${kept.join('、')}和「没有检测到代理就不打开」；种子、CPU 线程和文字渲染参数重新生成，本机代理和固定内核不沿用。`;
+    let text = `沿用${kept.join('、')}和「没有检测到代理就不打开」；种子、CPU 线程和文字渲染参数重新生成，代理和固定内核不沿用。`;
     if (missing.length) {
       text += `原环境没有保存（或写坏了）${missing.join('和')}，副本用新建的推荐默认值（${defaults.join('、')}），不沿用原环境按种子的设置。`;
     }
     const raw = p.localProxy != null && p.localProxy !== '';
-    if (raw) {
+    if (p.remoteProxy != null && p.remoteProxy !== '') {
+      text += '原环境用自己的代理：两个环境共用一个代理账号就是同一个出口，所以副本先设成没有检测到代理就不打开，要用代理请给它另设一个。';
+    } else if (raw) {
       text += FP.rules.parseLocalProxy(p.localProxy) ? '原环境用本机代理端口，副本改为跟随系统代理、没有检测到代理就不打开。'
         : '原环境的本机代理地址无效，副本改为跟随系统代理、没有检测到代理就不打开。';
     } else if (fields.requireProxy && p.requireProxy !== true) {
@@ -2006,7 +2031,9 @@
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
-    notify(list.length > 1 ? `已导出 ${list.length} 个环境的配置` : `已导出「${list[0]}」的配置`, { sub: `${fileName}：文件里有种子，请当作敏感文件保管`, ms: 6000 });
+    const login = list.some((n) => FP.remoteOf(byName(n))?.user);
+    notify(list.length > 1 ? `已导出 ${list.length} 个环境的配置` : `已导出「${list[0]}」的配置`, {
+      sub: `${fileName}：文件里有种子，请当作敏感文件保管${login ? '；代理的账号密码没有导出' : ''}`, ms: 6000 });
   }
 
   async function reseed(name) {
@@ -2195,6 +2222,10 @@
     recycle: (el) => { closeMenu(); recycle([el.dataset.name]); },
     'recycle-selected': () => { closeMenu(); recycle(selectedNames()); },
     'set-group-selected': () => { closeMenu(); setGroup(selectedNames()); },
+    'set-proxy': (el) => { closeMenu(); FP.proxy.assignDialog([el.dataset.name]); },
+    'set-proxy-selected': () => { closeMenu(); FP.proxy.assignDialog(selectedNames()); },
+    'check-proxy': (el) => { closeMenu(); FP.proxy.checkDialog([el.dataset.name]); },
+    'check-proxy-selected': () => { closeMenu(); FP.proxy.checkDialog(selectedNames()); },
     'export-selected': () => { closeMenu(); exportNames(selectedNames()); },
     'copy-selected-args': () => { closeMenu(); copyArgs(selectedNames().map(byName)); },
     'copy-args': (el) => { closeMenu(); const p = byName(el.dataset.name); if (p) copyArgs([p]); },
@@ -2233,6 +2264,8 @@
       openMenu(el, menuItem('select-all', 'selectAll', '全选', { disabled: !view.list.length, key: 'Ctrl+A' })
         + menuItem('clear-selection', 'clearSelection', '取消选择', { disabled: !sel.length })
         + SEP + menuItem('set-group-selected', 'tag', '设置分组…', { disabled: !sel.length, title: sel.length ? '' : '先选中环境' })
+        + menuItem('set-proxy-selected', 'vpn', '设置代理…', { disabled: !sel.length, title: sel.length ? '' : '先选中环境' })
+        + menuItem('check-proxy-selected', 'world', '检测代理', { disabled: !sel.some((n) => FP.proxy.hasProxy(byName(n))), title: sel.length ? '' : '先选中环境' })
         + menuItem('export-selected', 'export', '导出选中的配置', { disabled: !sel.length, title: sel.length ? '' : '先选中环境' })
         + menuItem('recycle-selected', 'recycle', '移到回收站…', { disabled: !r, key: 'Delete', title: sel.length && !r ? '选中的环境都在运行' : '' })
         + SEP + menuItem('open-profiles-folder', 'folder', '打开环境目录')
@@ -2378,6 +2411,6 @@
   FP.app = {
     state, notify, confirmDialog, openDialog, inputDialog, renderPage, refreshList, renderHeader, renderNav, renderStatus, navigate, openEditor,
     applyTheme, setTheme, byName, setProfiles, reloadList, launch, afterSave, closeEnvs, recycle, batchDialog, importDialog, failedNotice,
-    nameList, COLUMNS, DEFAULT_COLUMNS,
+    nameList, COLUMNS, DEFAULT_COLUMNS, busyText, ui: { field, combo, radio },
   };
 })();

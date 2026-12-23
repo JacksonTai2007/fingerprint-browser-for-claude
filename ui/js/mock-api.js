@@ -22,7 +22,16 @@
  *   fullVersion          'engine' = 完整版本号与内核一致（品牌为 Chrome 时传 --fingerprint-brand-version）| 'seed'；缺失 = seed。新建默认 engine
  *   localProxy           'http://127.0.0.1:端口' 或 'socks5://127.0.0.1:端口'（1 – 65535）；缺失 = 跟随系统代理 / TUN。
  *                        有它时启动前先检查端口，没在监听就拒绝打开（PROXY_DOWN，失效即断网），通过后传 --proxy-server
- *   requireProxy         布尔，缺失 = false；只在没有 localProxy 时生效：既没有能挡住直连的系统代理（覆盖 HTTPS、没有 PAC、例外列表
+ *   remoteProxy          自己的代理：'http://主机:端口'、'https://…' 或 'socks5://…'（主机是域名、IPv4 或 [IPv6]，不能带账号密码）；缺失 = 不用。
+ *                        不能和 localProxy 同时设。打开时先由本机的转发程序登录它，登录不上就拒绝打开（PROXY_DOWN，失效即断网）；
+ *                        浏览器的 --proxy-server 是转发程序在 127.0.0.1 上临时分配的端口
+ *   remoteProxyUser      代理账号，可缺失；最多 255 个字节，不能有冒号
+ *   remoteProxyPassword  代理密码，只写不读：createProfile / updateProfile / checkProxy 传明文，存下来的是 Windows 为当前用户加密的值，
+ *                        任何函数都不返回它，也不导出。去掉账号时一起删掉，去掉 remoteProxy 时账号密码一起删掉
+ *   hasRemoteProxyPassword  有没有存代理密码（不在 JSON 里）
+ *   exit                 上次「检测代理」看到的出口 { ip, country, region, city, org, timezone, checkedAt }（profiles\<名称>\exit.json）；
+ *                        没检测过、或那以后换了代理时为 null。country 是两个大写字母的代码，其余文字没有时为 ''
+ *   requireProxy         布尔，缺失 = false；只在没有 localProxy、remoteProxy 时生效：既没有能挡住直连的系统代理（覆盖 HTTPS、没有 PAC、例外列表
  *                        没有单独的 *），也没有接管外网路由、IPv6 不绕过的 TUN 时拒绝打开（NO_PROXY）。PAC 不算（脚本可能返回 DIRECT）；
  *                        规则见 util.js FP.directRisk / FP.requireProxyBlock（fp.ps1 Get-FpDirectRisk）
  *   engine               固定使用的内核目录名（rules.js ENGINE_IDS 之一）；缺失或 '' = 自动（与 fp.ps1 的选择顺序相同）。
@@ -83,12 +92,12 @@
  *   getChoices()                     → Choices
  *   createProfile(fields)            → Profile。fields：{ name, seed, platform, brand, timezone, lang, canvas?: 'noise',
  *                                      hardwareConcurrency?, textContrast?, textGamma?, deviceMemory?, gpu?, fullVersion?, engine?,
- *                                      localProxy?, requireProxy?, group?, note? }。没给的 CPU / 文字参数由启动器按种子生成
+ *                                      localProxy?, remoteProxy?, remoteProxyUser?, remoteProxyPassword?, requireProxy?, group?, note? }。没给的 CPU / 文字参数由启动器按种子生成
  *                                      （fp.ps1 New-Concurrency / New-TextParams，避开其他环境在用的文字参数）；没给 gpu 时
  *                                      windows / 本机平台写 real，没给 fullVersion 时写 engine；platform 缺失按 windows、brand 缺失按 Chrome
  *   updateProfile(name, patch)       → Profile。局部修改：patch 里出现的键覆盖，值为 null 的键删除（canvas 设为 null 即自然模式），
  *                                      undefined 视为没出现；其他键（包括 proxy 等未知键）原样保留。不能改名（用 renameProfile）。
- *                                      数字字段、canvas、group、note、localProxy、engine 传 '' 等同 null。
+ *                                      数字字段、canvas、group、note、localProxy、remoteProxy 三项、engine 传 '' 等同 null。
  *                                      环境正在运行时拒绝（RUNNING），只有 group / note 的补丁例外（启动器不读这两个键）。
  *                                      换种子时不会自动重算 CPU / 文字参数：需要的话由调用方把 suggestIdentity 的结果一起放进 patch
  *                                      （fp.ps1 Reset-IdentityFields 只重算已保存的字段，没保存的继续按新种子派生）
@@ -113,7 +122,8 @@
  *                                      content = { format: 'fingerprint-browser.profiles', version: 1, exportedAt: 毫秒, engine: { id, version },
  *                                      profiles: [{ name, config }] }，config 只含白名单键（seed、platform、brand、timezone、lang、canvas、
  *                                      hardwareConcurrency、textContrast、textGamma、deviceMemory、gpu、fullVersion、engine、localProxy、
- *                                      requireProxy、group、note、created），seed 写成 JSON 数字；没有旧 proxy、未知键和浏览器数据。
+ *                                      requireProxy、remoteProxy、group、note、created），seed 写成 JSON 数字；没有代理的账号密码、旧 proxy、
+ *                                      未知键和浏览器数据。
  *                                      值按导入的同一套规则检查，有无效的值（例如 localProxy 里写了账号密码）时整体失败（INVALID_CONFIG），不带出那个值
  *   importProfiles(text, opts)       → { created: Profile[], skipped: string[], failed: [{ name, message }] }。text 为导出文件的文本（≤ 60 KB）；
  *                                      opts = { onConflict: 'skip' | 'rename'（默认 skip）, identity: 'keep' | 'regenerate'（默认 regenerate：
@@ -127,6 +137,12 @@
  *                                      本机代理端口没在监听、按设置没检测到代理时拒绝，不会启动；成功后记录 lastLaunched / lastEngine
  *   checkLocalProxy(url)             → { listening, port, owner: { pid, name } | null }：只连 127.0.0.1 检查端口有没有程序在监听，
  *                                      owner 为监听它的进程（查不到时为 null）。url 先按 localProxy 规则检查，不合规时 ValidationError({ localProxy })
+ *   checkProxy(target)               → { ip, country, region, city, org, timezone, checkedAt, ms, via, rotating, previous }：经代理看一次出口
+ *                                      （只经代理查询 ipinfo.io 和 Cloudflare，网站看到的是代理的出口）。target 是 { name }（用这个环境保存的代理），
+ *                                      或还没保存的 { name?, remoteProxy, remoteProxyUser?, remoteProxyPassword? } / { localProxy }；给了 name 和账号、
+ *                                      没给密码时用保存的密码。ms 为登录代理的耗时；via 为先经过的系统代理（没有为 ''）；rotating = 两条连接看到的
+ *                                      出口 IP 不同（每次连接都换出口的轮换代理），比不了时为 null；previous 为上次检测的出口（没有为 null）。
+ *                                      检测的正是环境保存着的代理时记进 exit。连不上、登录不了时 PROXY_DOWN，message 说明原因
  *   openProfileFolder(name) / openProfilesFolder() / openInstallFolder() → { path }：在资源管理器中打开
  *   randomSeed()                     → 字符串，1 – 2147483646（与 fp.ps1 的 Get-Random 范围相同）
  *   suggestIdentity(seed, excludeName?) → { hardwareConcurrency, textContrast, textGamma }：新种子对应的值
@@ -143,8 +159,8 @@
  * ── 出错方式 ──
  *   字段校验失败：FP.ValidationError，fields 为 { 字段名: 提示 }，code 为 'INVALID_CONFIG'。
  *   其他失败：Error(message)，另带 code：'NOT_FOUND' | 'RUNNING' | 'INVALID_CONFIG' | 'INVALID_URL' |
- *   'PROXY_DOWN'（本机代理端口没在监听）| 'NO_PROXY'（按设置没检测到代理不打开）| 'ENGINE_MISSING'（固定的内核不在）|
- *   'ENGINE_MISMATCH'（内核构建清单与目录不符）（真实启动器还可能有 'EXTENSION_MISSING'；真实数据层在成功的响应读不出来时
+ *   'PROXY_DOWN'（本机代理端口没在监听，或自己的代理登录不上）| 'NO_PROXY'（按设置没检测到代理不打开）| 'ENGINE_MISSING'（固定的内核不在）|
+ *   'ENGINE_MISMATCH'（内核构建清单与目录不符）（真实数据层在成功的响应读不出来时
  *   抛 'BAD_RESPONSE'）。message 可直接给用户看。
  *
  * ── 接入真实启动器时的传输要求（已由 fp-ui.ps1 与 api.js 实现；这里只是说明，模拟层不涉及）──
@@ -350,6 +366,16 @@
     { name: '澳区-日常', running: false, state: stateOf(50 * MIN), cfg: { seed: '31770925', platform: 'windows', brand: 'Edge',
       timezone: 'Australia/Sydney', lang: 'en-AU', hardwareConcurrency: 6, textContrast: 0.95, textGamma: 1.25, gpu: 'real', fullVersion: 'engine',
       localProxy: 'http://127.0.0.1:7890', group: '澳洲', created: '2026-12-10 07:03:18' } },
+    // 自己的代理：带账号密码的住宅代理；检测过，出口在纽约，时区却是洛杉矶
+    { name: '美西-住宅代理', running: false, state: stateOf(4 * HOUR), cfg: { seed: '55120934', platform: 'windows', brand: 'Chrome',
+      timezone: 'America/Los_Angeles', lang: 'en-US', hardwareConcurrency: 8, textContrast: 0.83, textGamma: 1.3, gpu: 'real', fullVersion: 'engine',
+      remoteProxy: 'http://gate.example-proxy.com:7000', remoteProxyUser: 'customer-shop01-cc-us-session-a81f', remoteProxyPassword: 'dpapi:mock',
+      group: '美国店铺', created: '2026-12-20 10:11:12' },
+    exitKey: 'http://gate.example-proxy.com:7000|customer-shop01-cc-us-session-a81f', exit: { ip: '203.0.113.24', country: 'US', region: 'New York', city: 'New York', org: 'AS7018 AT&T Enterprises, LLC', timezone: 'America/New_York', checkedAt: now - 3 * HOUR } },
+    // 静态住宅 IP，SOCKS5；密码不对（打开和检测都会失败）
+    { name: '日区-住宅代理', running: false, cfg: { seed: '77401266', platform: 'windows', brand: 'Chrome', timezone: 'Asia/Tokyo', lang: 'ja-JP',
+      hardwareConcurrency: 12, textContrast: 0.49, textGamma: 1.75, gpu: 'real', fullVersion: 'engine', remoteProxy: 'socks5://198.51.100.40:1080',
+      remoteProxyUser: 'expired', remoteProxyPassword: 'dpapi:mock', created: '2026-12-21 18:30:00' } },
     // 不指定平台和品牌（不传 --fingerprint-platform / --fingerprint-brand）；语言与本机界面同为中文
     { name: '港区-临时', running: false, cfg: { seed: '7305518', platform: '', brand: '', timezone: 'Asia/Hong_Kong', lang: 'zh-HK',
       hardwareConcurrency: 12, textContrast: 0.71, textGamma: 1.45, created: '2026-09-28 22:10:05' } },
@@ -477,8 +503,11 @@
 
   // 返回给界面的环境：配置里启动器认识的字段（原样）+ 运行态字段。其他键（旧版的 proxy 常带账号密码、未知键）不返回
   const PROFILE_KEYS = new Set(['seed', 'platform', 'brand', 'timezone', 'lang', 'canvas', 'hardwareConcurrency', 'textContrast', 'textGamma',
-    'deviceMemory', 'gpu', 'fullVersion', 'localProxy', 'requireProxy', 'engine', 'group', 'note', 'created']);
+    'deviceMemory', 'gpu', 'fullVersion', 'localProxy', 'requireProxy', 'remoteProxy', 'remoteProxyUser', 'engine', 'group', 'note', 'created']);
+  /** 环境现在用的代理：检测结果（exit）记的是哪个代理的出口（fp-ui.ps1 Get-UiExitKey） */
+  const exitKey = (cfg) => FP.remoteOf?.(cfg)?.key || (R.parseLocalProxy(cfg?.localProxy) ? cfg.localProxy : '');
   const view = (e) => ({ ...Object.fromEntries(Object.entries(clone(e.cfg)).filter(([k]) => PROFILE_KEYS.has(k))), name: e.name, running: e.running,
+    hasRemoteProxyPassword: !!e.cfg.remoteProxyPassword, exit: e.exit && (e.exitKey ?? exitKey(e.cfg)) === exitKey(e.cfg) ? clone(e.exit) : null,
     lastLaunched: e.state?.lastLaunched ?? null, lastEngine: e.state?.engine ?? null, derived: derive(e.cfg.seed) });
 
   const autoEngine = () => engines.find((e) => e.exists) || null;
@@ -501,16 +530,16 @@
   }
 
   // ---- 写入前的字段检查 ----
-  const RUNTIME_KEYS = new Set(['name', 'running', 'lastLaunched', 'lastEngine', 'derived', 'configError']);
+  const RUNTIME_KEYS = new Set(['name', 'running', 'lastLaunched', 'lastEngine', 'derived', 'configError', 'hasRemoteProxyPassword', 'exit']);
   const REQUIRED = { seed: '种子不能为空', timezone: '时区不能为空', lang: '语言不能为空' };
   const NUMERIC = new Set(['hardwareConcurrency', 'textContrast', 'textGamma', 'deviceMemory']);
   /** 传 '' 时按 null 处理（新建时不写，修改时删除）的键 */
-  const EMPTY_IS_NULL = new Set([...NUMERIC, 'canvas', 'group', 'note', 'localProxy', 'engine']);
+  const EMPTY_IS_NULL = new Set([...NUMERIC, 'canvas', 'group', 'note', 'localProxy', 'remoteProxy', 'remoteProxyUser', 'remoteProxyPassword', 'engine']);
   const META_KEYS = new Set(['group', 'note']);
   const TEMPLATE_KEYS = new Set(['platform', 'brand', 'timezone', 'lang', 'canvas', 'gpu', 'fullVersion', 'deviceMemory', 'group', 'note',
     'engine', 'localProxy', 'requireProxy']);
   const EXPORT_KEYS = ['seed', 'platform', 'brand', 'timezone', 'lang', 'canvas', 'hardwareConcurrency', 'textContrast', 'textGamma', 'deviceMemory',
-    'gpu', 'fullVersion', 'engine', 'localProxy', 'requireProxy', 'group', 'note', 'created'];
+    'gpu', 'fullVersion', 'engine', 'localProxy', 'requireProxy', 'remoteProxy', 'group', 'note', 'created'];
   const FORMAT = 'fingerprint-browser.profiles';
   const FIELD_RULES = {
     seed: R.seed, platform: R.platform, brand: R.brand,
@@ -518,6 +547,7 @@
     // 数字字段在 rules.js：NaN、Infinity 一律无效
     hardwareConcurrency: R.hardwareConcurrency, textContrast: R.textContrast, textGamma: R.textGamma, deviceMemory: R.deviceMemory,
     gpu: (v) => R.gpu(v), fullVersion: R.fullVersion, localProxy: R.localProxy, requireProxy: R.requireProxy,
+    remoteProxy: R.remoteProxy, remoteProxyUser: R.remoteProxyUser, remoteProxyPassword: R.remoteProxyPassword,
     engine: R.engine, group: R.group, note: R.note,
   };
   function normalizeEmpty(fields) {
@@ -539,6 +569,13 @@
   function checkGpu(errors, platform, gpu) {
     if (!errors.gpu && !errors.platform) { const msg = R.gpu(gpu, isStr(platform) ? platform : ''); if (msg) errors.gpu = msg; }
   }
+  /** 代理的跨字段规则（fp-ui.ps1 Test-UiCombination）：两种代理只能用一个；账号密码不能没有地址，密码不能没有账号 */
+  function checkProxyFields(errors, cfg) {
+    if (['remoteProxy', 'remoteProxyUser', 'remoteProxyPassword', 'localProxy'].some((k) => errors[k])) return;
+    if (cfg.remoteProxy && cfg.localProxy) errors.remoteProxy = '自己的代理和本机代理端口只能用一个';
+    else if (!cfg.remoteProxy && (cfg.remoteProxyUser || cfg.remoteProxyPassword)) errors.remoteProxy = '请填写代理地址';
+    else if (cfg.remoteProxyPassword && !cfg.remoteProxyUser) errors.remoteProxyUser = '填了代理密码也要填账号';
+  }
   /** 写进 fingerprint.json 的值：种子存字符串（真实启动器写 [long]），平台转小写，数字字段转数字，分组去首尾空白，备注换行归一 */
   function storedValue(k, v) {
     if (k === 'seed') return String(v);
@@ -547,6 +584,7 @@
     if (k === 'group') return String(v).trim();
     if (k === 'note') return R.normalizeNote(v);
     if (k === 'canvas') return 'noise';
+    if (k === 'remoteProxyPassword') return `dpapi:mock-${sha256(v)[0].toString(16)}`; // 真实启动器存 Windows 加密后的值
     return clone(v);
   }
   const pick = (o, keys) => { const out = {}; for (const k of keys) if (o && has(o, k) && o[k] !== undefined) out[k] = o[k]; return out; };
@@ -558,6 +596,7 @@
       fe.created = '创建时间必须是不超过 64 个字符的文字，例如 2026-12-01 08:00:00';
     }
     checkGpu(fe, cfg.platform == null ? '' : cfg.platform, cfg.gpu);
+    checkProxyFields(fe, cfg);
     return fe;
   }
   /** 环境名数组：去重，只收字符串 */
@@ -590,6 +629,7 @@
     cfg.fullVersion = f.fullVersion != null ? f.fullVersion : 'engine';
     if (f.engine) cfg.engine = f.engine;
     if (f.localProxy) cfg.localProxy = f.localProxy;
+    for (const k of ['remoteProxy', 'remoteProxyUser', 'remoteProxyPassword']) if (f[k]) cfg[k] = storedValue(k, f[k]);
     if (f.requireProxy === true) cfg.requireProxy = true;
     if (f.group != null && String(f.group).trim()) cfg.group = String(f.group).trim();
     if (f.note != null && f.note !== '') cfg.note = R.normalizeNote(f.note);
@@ -614,9 +654,11 @@
     if (R.seed(cfg.seed)) throw fail('INVALID_CONFIG', `环境「${name}」的 fingerprint.json 中 seed 不是正整数：${cfg.seed}。请在编辑页换一个种子。`);
     if (R.platform(cfg.platform)) throw fail('INVALID_CONFIG', `环境「${name}」的 fingerprint.json 中 platform 无效：${cfg.platform}。只能是 windows、macos 或 linux。`);
     if (R.brandChars(cfg.brand)) throw fail('INVALID_CONFIG', `环境「${name}」的 fingerprint.json 中 brand 无效：${cfg.brand}。只能由字母、数字和 . _ - 组成（例如 Chrome）。`);
-    for (const k of ['gpu', 'fullVersion', 'localProxy', 'requireProxy', 'engine']) {
-      if (cfg[k] != null && FIELD_RULES[k](cfg[k])) throw fail('INVALID_CONFIG', `环境「${name}」的 fingerprint.json 中 ${k} 无效：${JSON.stringify(cfg[k])}。`);
+    for (const k of ['gpu', 'fullVersion', 'localProxy', 'remoteProxy', 'remoteProxyUser', 'requireProxy', 'engine']) {
+      if (cfg[k] != null && FIELD_RULES[k](cfg[k]) && !(k === 'remoteProxyUser' && !cfg.remoteProxy)) throw fail('INVALID_CONFIG', `环境「${name}」的 fingerprint.json 中 ${k} 无效：${JSON.stringify(cfg[k])}。`);
     }
+    if (cfg.remoteProxy && cfg.localProxy) throw fail('INVALID_CONFIG', `环境「${name}」的 fingerprint.json 中同时有 remoteProxy 和 localProxy：只能用一个，请在界面的编辑页重新选择出口。`);
+    if (cfg.remoteProxy && cfg.remoteProxyPassword && !cfg.remoteProxyUser) throw fail('INVALID_CONFIG', `环境「${name}」的 fingerprint.json 中有代理密码但没有账号，请在界面的编辑页重新填写代理。`);
     if (R.gpu(cfg.gpu, isStr(cfg.platform) ? cfg.platform : '')) {
       throw fail('INVALID_CONFIG', `环境「${name}」是 ${cfg.platform} 平台，gpu 只能缺失或 seed（真实显卡配 ${cfg.platform} 的 UA 更容易被识破）。`);
     }
@@ -634,6 +676,24 @@
       throw fail('INVALID_CONFIG', `环境「${name}」的完整版本号设为与内核一致，但读不到内核 ${engine.id} 的版本，已拒绝启动。`);
     }
     return engine;
+  }
+
+  /** 模拟登录代理：账号是 expired 时密码不对，主机名里有 timeout 时连不上 */
+  function proxyProblem(remote) {
+    const at = `${remote.host}:${remote.port}`;
+    if (remote.user === 'expired') return `代理 ${at} 拒绝了账号或密码（HTTP 407）`;
+    return remote.host.includes('timeout') ? `连不上代理 ${at}：一直没有回应，请检查地址和端口，以及现在的网络能不能连到它` : '';
+  }
+  /** 模拟的出口：同一个代理账号每次都一样 */
+  const EXITS = [
+    ['US', 'California', 'Los Angeles', 'AS7922 Comcast Cable Communications, LLC', 'America/Los_Angeles'], ['US', 'New York', 'New York', 'AS7018 AT&T Enterprises, LLC', 'America/New_York'],
+    ['JP', 'Tokyo', 'Tokyo', 'AS2516 KDDI CORPORATION', 'Asia/Tokyo'], ['GB', 'England', 'London', 'AS2856 British Telecommunications PLC', 'Europe/London'],
+    ['DE', 'Hesse', 'Frankfurt am Main', 'AS3320 Deutsche Telekom AG', 'Europe/Berlin'],
+  ];
+  function mockExit(key) {
+    const h = sha256(key)[1];
+    const [country, region, city, org, timezone] = EXITS[h % EXITS.length];
+    return { ip: `203.0.113.${1 + (h >>> 8) % 254}`, country, region, city, org, timezone, checkedAt: Date.now() };
   }
 
   FP.api = {
@@ -665,6 +725,7 @@
       if (nameErr) errors.name = nameErr;
       for (const k of Object.keys(REQUIRED)) if (f[k] == null && !errors[k]) errors[k] = REQUIRED[k];
       checkGpu(errors, f.platform == null ? 'windows' : f.platform, f.gpu);
+      checkProxyFields(errors, f);
       if (Object.keys(errors).length) throw new ValidationError(errors);
       return view(createEntry(f));
     },
@@ -685,8 +746,12 @@
         const gpu = p.gpu !== undefined ? p.gpu : entry.cfg.gpu, pl = p.platform !== undefined ? p.platform : entry.cfg.platform;
         if (!errors.gpu && !errors.platform && gpu === 'real') { const msg = R.gpu('real', isStr(pl) ? pl : ''); if (msg) errors.gpu = msg; }
       }
+      // 去掉代理时账号密码跟着去掉，去掉账号时密码跟着去掉
+      if (p.remoteProxy === null && p.remoteProxyUser === undefined) p.remoteProxyUser = null;
+      if (p.remoteProxyUser === null && p.remoteProxyPassword === undefined) p.remoteProxyPassword = null;
+      if (['remoteProxy', 'remoteProxyUser', 'remoteProxyPassword', 'localProxy'].some((k) => p[k] !== undefined)) checkProxyFields(errors, { ...entry.cfg, ...p });
       if (Object.keys(errors).length) throw new ValidationError(errors);
-      for (const k of keys) {
+      for (const k of Object.keys(p).filter((x) => p[x] !== undefined && !RUNTIME_KEYS.has(x))) {
         const v = p[k];
         if (v === null || (k === 'canvas' && !isNoise(v))) delete entry.cfg[k];
         else entry.cfg[k] = storedValue(k, v);
@@ -897,10 +962,16 @@
       const cfg = entry.cfg;
       const engine = launchChecks(entry, [].concat(o.url ?? []));
       if (entry.running) throw fail('RUNNING', `请先关闭环境「${name}」的浏览器窗口，再重新打开以应用隐私设置。`);
+      const remote = FP.remoteOf(cfg);
+      if (remote) {
+        await wait(900); // 先登录代理
+        const problem = proxyProblem(remote);
+        if (problem) throw fail('PROXY_DOWN', `${problem}。没有打开：失效即断网，不会改走系统代理`);
+      }
       const proxy = R.parseLocalProxy(cfg.localProxy);
       if (proxy && !listening.has(proxy.port)) throw fail('PROXY_DOWN', `本机代理端口 ${proxy.port} 没有在监听：失效即断网，不会改走系统代理`);
       // 没有本机代理且 requireProxy：只有系统代理、或接管外网路由且 IPv6 不绕过的 TUN 才算有代理（fp.ps1 Get-FpRequireProxyBlock）
-      const block = !proxy && cfg.requireProxy === true ? FP.requireProxyBlock(network) : '';
+      const block = !remote && !proxy && cfg.requireProxy === true ? FP.requireProxyBlock(network) : '';
       if (block) throw fail('NO_PROXY', block);
 
       // 提醒的内容对应 fp.ps1 的 Write-Warning（语音提示在 fp.ps1 里不是警告，这里不返回）
@@ -917,13 +988,14 @@
       if (platform === 'macos' || platform === 'linux') {
         warnings.push(`在 Windows 上伪装 ${FP.PLATFORM[platform].label}：WebGPU、触控、系统字体、字体集合和语音都会露出 Windows 的特征，建议优先使用 Windows。`);
       }
-      if (!proxy) for (const w of FP.networkWarnings(ov.network)) warnings.push(w.text);
+      if (!remote && !proxy) for (const w of FP.networkWarnings(ov.network)) warnings.push(w.text);
       if (cfg.brand && R.brand(cfg.brand)) warnings.push(`内核不识别品牌 ${cfg.brand}，效果等同不指定（Opera / Vivaldi 也是）`);
       const cpu = Number(cfg.hardwareConcurrency);
       if (platform !== 'macos' && Number.isFinite(cpu) && cpu > machine.cpuThreads) {
         warnings.push(`环境「${name}」的 CPU 线程数 ${cpu} 超过本机的 ${machine.cpuThreads} 个，与实际并行能力不符，可能被识破。`);
       }
       if (entry.state?.engine && entry.state.engine !== engine.id) warnings.push(`上次用 ${entry.state.engine} 打开，这次用 ${engine.id}：内核不同，指纹会变化`);
+      if (remote) for (const other of store.filter((e) => e !== entry && e.running && FP.remoteOf(e.cfg)?.key === remote.key)) warnings.push(`与正在运行的「${other.name}」用同一个代理账号，出口可能相同`);
       if (proxy) for (const other of store.filter((e) => e !== entry && e.running && e.cfg.localProxy === cfg.localProxy)) warnings.push(`与正在运行的「${other.name}」共用出口`);
       entry.running = true;
       entry.state = { lastLaunched: Date.now(), engine: engine.id, engineVersion: engine.version };
@@ -937,6 +1009,30 @@
       const { port } = R.parseLocalProxy(url);
       const owner = listening.has(port) ? listening.get(port) : null;
       return { listening: listening.has(port), port, owner: owner ? { ...owner } : null };
+    },
+
+    async checkProxy(target) {
+      await wait(700);
+      const t = target && typeof target === 'object' && !Array.isArray(target) ? target : null;
+      if (!t) throw new ValidationError({ remoteProxy: '参数无效' });
+      const errors = {};
+      for (const k of Object.keys(t)) if (!['name', 'remoteProxy', 'remoteProxyUser', 'remoteProxyPassword', 'localProxy'].includes(k)) errors[k] = '不支持的字段';
+      Object.assign(errors, checkFields(pick(t, ['remoteProxy', 'remoteProxyUser', 'remoteProxyPassword', 'localProxy'])));
+      if (Object.keys(errors).length) throw new ValidationError(errors);
+      const entry = t.name == null ? null : find(t.name);
+      if (t.name != null && !entry) throw fail('NOT_FOUND', `没有环境「${t.name}」`);
+      const given = t.remoteProxy || t.localProxy;
+      if (!given && !entry) throw new ValidationError({ remoteProxy: '请填写代理地址' });
+      const cfg = given ? t : entry.cfg;
+      const remote = FP.remoteOf(cfg), key = exitKey(cfg);
+      if (!key) throw fail('INVALID_CONFIG', `环境「${entry.name}」没有设代理`);
+      const problem = remote ? proxyProblem(remote) : listening.has(R.parseLocalProxy(cfg.localProxy).port) ? '' : `连不上代理 127.0.0.1:${R.parseLocalProxy(cfg.localProxy).port}：对方拒绝了连接，或网络不通，请检查地址和端口`;
+      if (problem) throw fail('PROXY_DOWN', problem);
+      const exit = mockExit(key);
+      const same = entry && exitKey(entry.cfg) === key;
+      const previous = same ? view(entry).exit : null;
+      if (same) { entry.exit = clone(exit); entry.exitKey = key; }
+      return { ...exit, ms: 180 + (sha256(key)[2] % 900), via: remote && network.systemProxy.enabled ? 'http://127.0.0.1:7890' : '', rotating: /rotat/.test(remote?.user || ''), previous };
     },
 
     async openProfileFolder(name) {

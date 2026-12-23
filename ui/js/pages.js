@@ -8,7 +8,7 @@
   const FP = window.FP;
   const { api, icon, esc } = FP;
 
-  const local = { checking: false, enginesError: '', overviewLoading: false, ports: new Map(), pinning: false, polling: false };
+  const local = { checking: false, enginesError: '', overviewLoading: false, ports: new Map(), exits: new Map(), pinning: false, polling: false };
   const rerender = (page) => { if (FP.state.page === page) FP.app.renderPage(); };
 
   // ---------- 标记（参数里的 HTML 都已转义） ----------
@@ -103,7 +103,7 @@
     } else if (gpuSeed.length) gpuSide = status('muted', `${gpuReal.length} 个真实 · ${gpuSeed.length} 个按种子`);
     else gpuSide = status('ok', eff.length ? '全部用真实显卡' : '新建默认真实显卡');
     return page(`
-      ${head('隐私防护', '所有环境共用这些防护，由内核补丁、启动参数和隐私扩展共同完成。', `<button class="btn" data-action="nav" data-page="engine">${icon('chip')}查看内核</button>`)}
+      ${head('隐私防护', '所有环境共用这些防护，由内核补丁、启动参数和浏览器首选项共同完成。', `<button class="btn" data-action="nav" data-page="engine">${icon('chip')}查看内核</button>`)}
       ${banner}
       ${group('字体与语音', [
         row('font', '中文字体隐藏', cjkDesc, needs(2)),
@@ -129,7 +129,6 @@
         row('font', '本地字体枚举', '网页不能用 Local Font Access 列出本机安装的字体，以前的授权一并清除。', status('ok', '已拒绝')),
         row('lock', '本机与局域网访问', '公网页面访问 127.0.0.1 和局域网地址（例如代理客户端的控制端口）默认拒绝，以前的授权一并清除。', status('ok', '已拒绝')),
         row('network', '网络预测与 QUIC', '关闭网络预测和 QUIC，浏览器改用其他受支持的传输。', status('ok', '已关闭')),
-        row('shield', '隐私扩展', '只拦截 claude.ai 发起的几类采集请求（事件上报、RUM、s-cdn 脚本），所有环境统一加载；不读 Cookie，没有内容脚本。', status('ok', '已加载')),
         row('terminal', '启动参数校验', '配置里的值先校验再拼进启动参数；被改坏的配置会拒绝启动，不会注入额外开关。', status('ok', '已启用')),
       ])}
       ${group('仍未覆盖', [
@@ -146,12 +145,39 @@
   }
 
   // ---------- 网络检查 ----------
-  /** 按环境的出口：本机代理按端口归并（重复端口标黄），其余按「跟随系统」「没有代理不打开」归并；risk 为 FP.directRisk 的原因 */
+  /** 环境名列表，运行中的注明 */
+  const withState = (e) => e.names.map((n) => `「${esc(n)}」${e.running.includes(n) ? '<span class="weak">（运行中）</span>' : ''}`).join('、');
+  /** 用自己的代理的环境：同一个代理账号归在一起；出口是上次检测看到的，可以在这里重新检测 */
+  function ownProxies(state) {
+    const byKey = new Map(); // key → { remote, names: [], running: [], exit }
+    for (const p of state.profiles) {
+      const remote = p.configError ? null : FP.remoteOf(p);
+      if (!remote) continue;
+      if (!byKey.has(remote.key)) byKey.set(remote.key, { remote, names: [], running: [], exit: null });
+      const e = byKey.get(remote.key);
+      e.names.push(p.name);
+      if (p.running) e.running.push(p.name);
+      if (p.exit && (!e.exit || p.exit.checkedAt > e.exit.checkedAt)) e.exit = p.exit;
+    }
+    return [...byKey.values()].map((e) => {
+      const shared = e.names.length > 1, chk = local.exits.get(e.remote.key), x = chk?.result || e.exit;
+      const side = chk?.queued ? status('muted', '等待中') : chk?.busy ? '<span class="status status--muted"><span class="ring" aria-hidden="true"></span>检测中</span>' : chk?.error ? status('warn', '不能用')
+        : chk?.result ? status(x.rotating ? 'warn' : 'ok', x.rotating ? '每次换 IP' : `能用 · ${FP.num(x.ms / 1000)} 秒`) : '';
+      const desc = [`${e.remote.user ? `账号 <span class="mono">${esc(e.remote.user)}</span> · ` : ''}${withState(e)}`,
+        chk?.error ? `<span class="fwarn">${esc(chk.error)}</span>` : x ? esc(`出口 ${[x.ip, FP.exitPlace(x)].filter(Boolean).join(' · ')}${chk?.result ? '' : `（${FP.relTime(x.checkedAt)}检测）`}`) : '',
+        shared ? '这些环境用同一个代理账号，出口很可能相同；要分开时给它们各用一个代理，或在账号里用不同的会话。' : ''].filter(Boolean).join('<br>');
+      return row('vpn', `${esc(FP.proxyLabel(e.remote))}${shared ? ` <span class="tag tag--warn">${e.names.length} 个环境共用</span>` : ''}`, desc,
+        `${side}<button class="btn" data-action="check-exit" data-name="${esc(e.names[0])}" data-key="${esc(e.remote.key)}"${chk?.busy ? ' disabled' : ''}>检测代理</button>`);
+    });
+  }
+
+  /** 按环境的出口：自己的代理按账号归并，本机代理按端口归并（重复的标黄），其余按「跟随系统」「没有代理不打开」归并；risk 为 FP.directRisk 的原因 */
   function exits(state, risk) {
     const ports = new Map(); // 端口 → { urls: Set, names: [], running: [] }
     const system = [], require = [], broken = [];
     for (const p of state.profiles) {
-      if (p.configError) continue;
+      if (p.configError || FP.remoteOf(p)) continue;
+      if (p.remoteProxy) { broken.push(p.name); continue; }
       const raw = typeof p.localProxy === 'string' ? p.localProxy : '';
       const proxy = FP.rules.parseLocalProxy(raw);
       if (proxy) {
@@ -164,7 +190,7 @@
       else if (p.requireProxy === true) require.push(p.name);
       else system.push(p.name);
     }
-    const rows = [...ports].sort((a, b) => a[0] - b[0]).map(([port, e]) => {
+    const rows = ownProxies(state).concat([...ports].sort((a, b) => a[0] - b[0]).map(([port, e]) => {
       const shared = e.names.length > 1;
       const chk = local.ports.get(port);
       let result = '';
@@ -175,11 +201,11 @@
         result = r.listening ? status('ok', r.owner?.name ? `在监听 · ${r.owner.name}` : '在监听') : status('warn', '没有在监听');
       }
       const title = `本机代理端口 ${port}${shared ? ` <span class="tag tag--warn">${e.names.length} 个环境共用出口</span>` : ''}`;
-      const desc = `<span class="mono">${[...e.urls].map(esc).join('、')}</span> · ${e.names.map((n) => `「${esc(n)}」${e.running.includes(n) ? '<span class="weak">（运行中）</span>' : ''}`).join('、')}`
+      const desc = `<span class="mono">${[...e.urls].map(esc).join('、')}</span> · ${withState(e)}`
         + (shared ? '<br>这些环境的出口相同，网站看到的是同一个 IP；要分开时，在代理软件里给它们各开一个入站端口。' : '');
       const btn = `<button class="btn" data-action="check-port" data-port="${port}" data-url="${esc([...e.urls][0])}"${chk?.busy ? ' disabled' : ''}>检测端口</button>`;
       return row('vpn', title, desc, `${result}${btn}`);
-    });
+    }));
     if (system.length) {
       // 与启动器同一条规则（FP.directRisk）：没接管外网路由的 TUN、PAC、不覆盖 HTTPS 的系统代理都挡不住直连
       rows.push(row('world', '跟随系统代理 / TUN', `${names(system, 8)}${risk.length ? `<br>${esc(`当前流量可能直连：${risk.join('；')}`)}。` : ''}`,
@@ -191,7 +217,7 @@
       rows.push(row('lock', '跟随系统，没有检测到代理就不打开', `${names(require, 8)}${block ? `<br>${esc(block)}。` : ''}`,
         block ? status('warn', `${require.length} 个现在会拒绝打开`) : status('ok', `${require.length} 个环境`)));
     }
-    if (broken.length) rows.push(row('warning', '本机代理地址无效', `${names(broken, 8)}：启动器会拒绝打开，请在编辑页重新填写端口。`, status('warn', `${broken.length} 个环境`)));
+    if (broken.length) rows.push(row('warning', '代理地址无效', `${names(broken, 8)}：启动器会拒绝打开，请在编辑页重新填写代理。`, status('warn', `${broken.length} 个环境`)));
     if (!rows.length) rows.push(row('profiles', state.loading ? '正在读取环境…' : '还没有环境', ''));
     return rows;
   }
@@ -249,20 +275,20 @@
       ${head('网络检查', '只读查看系统代理、PAC、TUN 与 IPv6 路由，不修改任何系统设置。', btn)}
       ${banner}
       ${group('出口', [
-        row('world', '系统代理', `没有设本机代理端口的环境，流量交给 Windows 系统代理。${spNote ? `<br>${esc(spNote)}` : ''}`, spSide),
+        row('world', '系统代理', `没有设代理的环境，流量交给 Windows 系统代理；设了自己的代理的环境，也先经过它去连那个代理。${spNote ? `<br>${esc(spNote)}` : ''}`, spSide),
         row('code', 'PAC 自动代理', `Windows 的自动配置脚本；设置后 Chromium 优先按脚本选择代理，脚本可能对网站返回 DIRECT。${wpad}`, pacSide),
         row('vpn', 'TUN 网卡', '按名称识别常见的 TUN / VPN 虚拟网卡（Clash、sing-box、WireGuard 等），再看访问外网的路由是否经过它：'
           + `Tailscale、ZeroTier 这类组网 VPN 常驻，却只接管组网流量。${tun.routeError ? `<br>${esc(`查不了路由：${tun.routeError}`)}` : ''}`, tunSide),
         v6Row,
         row('world', 'DNS', 'DNS 出口由系统和 TUN 决定，本工具不改动。', status('muted', '跟随系统')),
       ])}
-      ${group('按环境的出口', exits(state, risk), { id: 'net-exits', sub: '设了本机代理端口的环境不跟随系统代理；端口没在监听时拒绝打开（失效即断网）' })}
+      ${group('按环境的出口', exits(state, risk), { id: 'net-exits', sub: '设了自己的代理或本机代理端口的环境不跟随系统代理；代理登录不上、端口没在监听时拒绝打开（失效即断网）' })}
       ${group('浏览器侧限制', [
         row('key', 'SOCKS 代理', socks ? esc(socks.text) : '系统代理里没有 socks= 条目。', socks ? status('warn', '存在') : status('ok', '未使用')),
         row('mic', 'WebRTC', '禁止不经代理的 UDP。', status('ok', '已限制')),
         row('lock', '本地网络访问', '公网页面访问 127.0.0.1 和局域网地址默认拒绝。', status('ok', '已拒绝')),
       ])}
-      <div class="sgroup">${alert('info', '跟随系统代理不等于自动阻止直连：代理关闭、TUN 规则里的 DIRECT 或 IPv6 绕过都可能产生直连。要失效即断网，请给环境设本机代理端口。公网出口请以代理软件的配置和实际测量为准。')}</div>`);
+      <div class="sgroup">${alert('info', '跟随系统代理不等于自动阻止直连：代理关闭、TUN 规则里的 DIRECT 或 IPv6 绕过都可能产生直连。要失效即断网，请给环境设自己的代理或本机代理端口。')}</div>`);
   }
 
   // ---------- 内核 ----------
@@ -422,12 +448,12 @@
         row('play', '打开或关闭多个环境前确认', '一次打开或关闭 2 个或更多环境时先确认。', toggle('data-setting="confirmBatch"', s.confirmBatch ?? true, '打开或关闭多个环境前确认')),
       ], { id: 'set-launch' })}
       ${group('目录', [
-        row('folder', '安装目录', '内核、启动器、隐私扩展和环境目录都在这里。', dir(o?.installDir, 'install')),
+        row('folder', '安装目录', '内核、启动器和环境目录都在这里。', dir(o?.installDir, 'install')),
         row('folder', '环境目录', '每个环境一个文件夹，里面是 fingerprint.json 和浏览器数据。移到回收站的环境从 Windows 回收站还原后，点列表的「刷新」。', dir(o?.profilesDir, 'profiles')),
       ], { id: 'set-dirs' })}
       ${group('关于', [
         row('<img class="scard__logo" src="img/logo.svg" alt="">', `指纹浏览器${o?.version ? ` ${esc(o.version)}` : ''}`,
-          `${o?.engine ? `内核：${engineName(o.engine)}。` : ''}只在本机运行，不联网、不收集数据，也不自动检查更新；「查看新版本」用系统默认浏览器打开发布页。`,
+          `${o?.engine ? `内核：${engineName(o.engine)}。` : ''}只在本机运行，不收集数据，也不自动检查更新；只有「检测代理」会经环境自己的代理查询出口 IP（ipinfo.io 和 Cloudflare）。「查看新版本」用系统默认浏览器打开发布页。`,
           `<button class="btn" data-action="open-release-page">${icon('world')}查看新版本</button>`),
         row('note', '许可证', '启动器和界面使用 MIT 许可证；内核基于 fingerprint-chromium（BSD-3-Clause）和 Chromium，修改内容见源码仓库。许可证全文在安装目录的 LICENSE.txt 和 THIRD-PARTY-NOTICES.txt。',
           `<button class="btn" data-action="page-open-folder" data-dir="install">${icon('folder')}打开</button>`),
@@ -440,7 +466,7 @@
   FP.pageEnter = Object.assign(FP.pageEnter || {}, {
     engine: () => { loadEngines(); },
     // 端口检测结果只在这一次停留里有效（端口状态随时会变）；进页面的微任务里清掉，画面上看不到旧结果
-    network: () => { if (local.ports.size) { local.ports.clear(); rerender('network'); } },
+    network: () => { if (local.ports.size || local.exits.size) { local.ports.clear(); local.exits.clear(); rerender('network'); } },
   });
 
   Object.assign(FP.actions, {
@@ -477,6 +503,19 @@
       }
       rerender('network');
       document.querySelector(`[data-action="check-port"][data-port="${port}"]`)?.focus({ preventScroll: true });
+    },
+    /** 经一个环境自己的代理看出口；结果也记进这个环境（profiles 里的 exit.json） */
+    async 'check-exit'(el) {
+      const { name, key } = el.dataset;
+      if (local.exits.get(key)?.busy) return;
+      local.exits.set(key, { busy: true, queued: true });
+      const started = () => { local.exits.set(key, { busy: true }); rerender('network'); };
+      rerender('network');
+      try { local.exits.set(key, { result: await FP.proxy.check({ name }, { onStart: started }) }); } catch (e) { local.exits.set(key, { error: e?.message || String(e) }); }
+      try { FP.app.setProfiles(await api.listProfiles()); } catch { /* 列表下次刷新再更新 */ }
+      rerender('network');
+      // 等的时候焦点可能已经去了别处（例如搜索框）：只在焦点落空时放回来
+      if (!document.activeElement || document.activeElement === document.body) document.querySelector(`[data-action="check-exit"][data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
     },
     /** 启动时没读到概览：重新读一次，成功后状态栏、导航和当前页一起更新 */
     async 'reload-overview'() {

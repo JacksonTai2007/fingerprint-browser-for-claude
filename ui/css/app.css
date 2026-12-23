@@ -515,7 +515,7 @@ textarea.input { display: block; height: auto; min-height: 72px; padding: 6px 11
 .col-render { width: 96px; }
 .col-group { width: 104px; }
 .col-note { width: 180px; }
-.col-network { width: 112px; }
+.col-network { width: 176px; }
 .col-engine { width: 120px; }
 .col-created { width: 132px; }
 .col-last { width: 96px; }
@@ -612,6 +612,17 @@ textarea.input { display: block; height: auto; min-height: 72px; padding: 6px 11
 .ed-sliders { display: flex; flex-direction: column; gap: 2px; max-width: 520px; margin-top: 8px; }
 .sexp__text { color: var(--text-2); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .srow .infobar { margin-top: 10px; }
+.infobar__acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+/* 自己的代理：类型、主机:端口一行，账号、密码一行。密码框不用 type=password，免得界面窗口的内核弹出“保存密码” */
+.proxy-form { display: flex; flex-direction: column; gap: 8px; align-self: stretch; max-width: 648px; margin: 2px 0 8px; padding-left: 28px; }
+.proxy-form__row { display: flex; align-items: center; gap: 8px; }
+.proxy-form__row .input { flex: 1 1 0; min-width: 0; }
+.proxy-form__row .input[data-f="remotePort"] { flex: 0 0 88px; }
+.proxy-form__type { width: 108px; flex: none; }
+.proxy-form__type select { width: 100%; }
+.proxy-form__row .fhint { margin: 0; flex: 1; }
+.proxy-form .ferr { margin-top: -4px; }
+.input[data-f="remotePassword"]:not(:placeholder-shown), .input--secret:not(:placeholder-shown) { -webkit-text-security: disc; }
 .dl { user-select: none; }
 .dl tbody tr.row { scroll-margin-top: 36px; }
 
@@ -645,6 +656,8 @@ textarea.input { display: block; height: auto; min-height: 72px; padding: 6px 11
   animation: dialog-in .25s cubic-bezier(0, 0, 0, 1);
 }
 @keyframes dialog-in { from { opacity: 0; transform: scale(1.05); } }
+/* 已经开着的对话框换内容：不再淡入一次 */
+.dialog-root.is-update, .dialog-root.is-update .dialog { animation: none; }
 .dialog--wide { width: min(560px, calc(100vw - 48px)); }
 .dialog__main { padding: 24px; }
 .dialog__title { font: 600 20px/28px var(--font-display); margin-bottom: 12px; }
@@ -683,13 +696,33 @@ textarea.input { display: block; height: auto; min-height: 72px; padding: 6px 11
 .file-pick__name { font-size: 13px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .imp-sum { font-size: 13px; margin-bottom: 8px; }
 .imp-sum .small { margin-top: 2px; }
+/* 设置代理、检测代理 */
+.px-text { display: block; height: auto; min-height: 112px; padding: 6px 11px; line-height: 20px; font-family: var(--font-mono); font-size: 13px; white-space: pre; overflow: auto; resize: vertical; }
+.px-line { display: flex; align-items: center; gap: 10px; margin: 12px 0; font-size: 13px; }
+.px-line .combo { width: 112px; }
+.px-line .combo select { width: 100%; }
+.px-tick { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+.px-map .px-to, .px-list .px-out { margin-left: auto; padding-left: 16px; min-width: 0; color: var(--text-2); }
+.px-map .px-to { overflow: hidden; text-overflow: ellipsis; }
+.px-list { max-height: 320px; margin-top: 12px; }
+.px-list li { white-space: normal; padding: 3px 0; align-items: flex-start; }
+.px-list li + li { border-top: 1px solid var(--stroke-divider); }
+.px-list li > b { max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.px-list .px-out { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 2px 8px; text-align: right; color: var(--text-1); }
+.px-list .px-out .tag { margin-left: 0; }
+.px-list .fwarn { color: var(--warn-text); }
+.dialog .infobar .ring { margin-top: 1px; }
+.link-btn { border: 0; padding: 0; background: transparent; color: var(--accent-text); font-size: 12px; }
+.link-btn:hover { text-decoration: underline; }
 #imp-preview:empty { display: none; }
 #imp-preview { margin-bottom: 4px; }
 
 /* ========== 通知 ========== */
 .notify-root { position: fixed; right: 16px; bottom: 40px; z-index: 90; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; pointer-events: none; }
+/* 编辑页底部是保存、取消：通知放到它们上面。通知里没有能点的东西，点在它上面等于点它盖住的控件 */
+body:has(.edit-foot) .notify-root { bottom: 96px; }
 .notify {
-  pointer-events: auto; display: flex; gap: 12px; width: 360px; padding: 12px 16px; border-radius: var(--r-overlay);
+  display: flex; gap: 12px; width: 360px; padding: 12px 16px; border-radius: var(--r-overlay);
   background: var(--flyout); border: 1px solid var(--stroke-flyout); box-shadow: var(--shadow-flyout);
   animation: toast-in .3s cubic-bezier(0, 0, 0, 1);
 }

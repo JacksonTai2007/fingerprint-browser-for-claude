@@ -18,6 +18,7 @@ directory only) and how often a batch reads the other profiles; the real recycle
 directories the shell cannot move or put into the recycle bin.
 """
 import base64
+import contextlib
 import http.client
 import json
 import os
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote
 
@@ -113,6 +115,8 @@ function Start-Process {
     param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory, [switch]$PassThru)
     $entry = @{ FilePath = $FilePath; Arguments = $ArgumentList } | ConvertTo-Json -Compress -Depth 4
     [IO.File]::AppendAllText($env:TEST_LAUNCHES, $entry + "`n", (New-Object Text.UTF8Encoding $false))
+    # 代理转发程序是真的（test_ui_proxy.py 才会用到）；浏览器从不启动
+    if ([IO.Path]::GetFileName($FilePath) -eq 'FingerprintProxy.exe') { return Microsoft.PowerShell.Management\Start-Process @PSBoundParameters }
 }
 function Invoke-Item {
     param([string]$LiteralPath)
@@ -212,7 +216,7 @@ FILES = {'TEST_PROCS': 'procs.txt', 'TEST_LAUNCHES': 'launches.jsonl', 'TEST_OPE
          'TEST_PROCS_NEXT': 'procs-next.txt'}
 # Keys an export may contain (contract section 5), in no particular order.
 EXPORT_KEYS = ['seed', 'platform', 'brand', 'timezone', 'lang', 'canvas', 'hardwareConcurrency', 'textContrast', 'textGamma',
-               'deviceMemory', 'gpu', 'fullVersion', 'engine', 'localProxy', 'requireProxy', 'group', 'note', 'created']
+               'deviceMemory', 'gpu', 'fullVersion', 'engine', 'localProxy', 'requireProxy', 'remoteProxy', 'group', 'note', 'created']
 BASE = dict(platform='windows', brand='Chrome', timezone='UTC', lang='en-US')
 NEW_NAME = re.compile(r'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d')
 # Profile names checked code point by code point (fp-ui.ps1 Get-UiNameError, ui/js/rules.js name): refused names with a
@@ -354,7 +358,6 @@ def make_install(root):
         shutil.copy2(SOURCE / item, root / item)
     for folder in ('ui', 'data', 'check'):
         shutil.copytree(SOURCE / folder, root / folder)
-    shutil.copytree(SOURCE / 'extensions', root / 'extensions', ignore=shutil.ignore_patterns('_metadata'))
     (root / 'wrapper.ps1').write_text(WRAPPER, encoding='utf-8-sig')
     (root / FILES['TEST_GPUS']).write_text(json.dumps(GPUS), encoding='utf-8')
     (root / FILES['TEST_BIN']).mkdir()
@@ -478,9 +481,9 @@ def check_new_identities(root, names):
 
 
 class Service:
-    def __init__(self, root, env):
+    def __init__(self, root, env, run_by=()):
         self.root = root
-        self.proc = subprocess.Popen([PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(root / 'wrapper.ps1')],
+        self.proc = subprocess.Popen([*run_by, PS, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(root / 'wrapper.ps1')],
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
                                      creationflags=subprocess.CREATE_NO_WINDOW)
         self.lines = []
@@ -540,7 +543,7 @@ def lines(path):
     return [line for line in path.read_text('utf-8').splitlines() if line] if path.exists() else []
 
 
-def main():
+def service():
     language = ui_language()
     assert re.fullmatch(r'[a-z]{2,3}(-[A-Za-z0-9]+)*', language), language
     # 安装目录名带空格、#、% 和中文：体检页网址必须按 [Uri] 转义，参数里的路径照样加引号
@@ -1011,7 +1014,7 @@ def main():
             assert launch['FilePath'] == str(chrome)
             assert '--fingerprint=424242' in args and f'--user-data-dir="{root / "profiles/Account A/data"}"' in args, args
             assert '--disable-spoofing=canvas,audio,clientrects' in args and '--text-contrast=0.71' in args and '--text-gamma=1.45' in args, args
-            assert f'--load-extension="{root / "extensions/claude-privacy"}"' in args and '--' not in args
+            assert not any(a.startswith('--load-extension') for a in args) and '--' not in args
             # A profile without the new fields launches exactly as before (no gpu token, no brand version, no proxy)
             assert args == launch_args(root, 'Account A', config('Account A'), 'chromium-privacy-150'), args
             prefs = json.loads((root / 'profiles/Account A/data/Default/Preferences').read_text('utf-8'))
@@ -1094,7 +1097,7 @@ def main():
             (root / 'check/index.html.away').rename(root / 'check/index.html')
             assert svc.ok('launchProfile', 'Gpu Real', {'check': None})['name'] == 'Gpu Real' and '--' not in last_launch()['Arguments']
 
-            # Local proxy port: checked first (PROXY_DOWN, fail closed), then --proxy-server right before --load-extension, no
+            # Local proxy port: checked first (PROXY_DOWN, fail closed), then --proxy-server as the last switch, no
             # system proxy / TUN warnings, and a warning when another running profile has the same exit
             set_net(synthetic_net())
             port = free_port()
@@ -1110,7 +1113,7 @@ def main():
             warnings = svc.ok('launchProfile', 'Local Proxy')['warnings']
             args = last_launch()['Arguments']
             assert args == launch_args(root, 'Local Proxy', config('Local Proxy'), 'chromium-privacy-150'), args
-            assert args[args.index(f'--proxy-server=socks5://127.0.0.1:{port}') + 1].startswith('--load-extension='), args
+            assert args[-1] == f'--proxy-server=socks5://127.0.0.1:{port}', args
             assert any('与正在运行的「Twin」共用出口' in w for w in warnings) and not any('Noise' in w for w in warnings), warnings
             assert not any('可能直连' in w for w in warnings), warnings
             running()
@@ -1366,25 +1369,43 @@ def main():
             assert 'engine' not in config('Account A')
             print('PASS: pinProfiles pins / unpins through the updateProfile checks, refuses running profiles and language packs the engine lacks, one by one')
 
-            ops_check(svc, fx)
-            import_check(svc, fx)
-            api_parity_check(svc, fx)
-            name_rule_parity_check(svc)
-            network_rule_parity_check()
-            lang_rule_parity_check()
             ui_check(svc, root, config)
         finally:
             svc.stop()
             if svc.proc.returncode not in (None, 0, 1, -9) and svc.lines:
                 print('\n'.join(svc.lines[-20:]))
-        window_check(root, env, launches)
-        single_window_check(root, env, launches)
-    recycle_bin_function_check()
-    alias_check()
-    case_check()
-    batch_identity_check()
-    engine_build_check()
-    print('All UI service checks passed. No real browser profile was used.')
+
+
+@contextlib.contextmanager
+def fresh_install():
+    """An install directory of its own with the fixture profiles: (root, environment, helpers)."""
+    with tempfile.TemporaryDirectory(prefix='fp-ui test #%测试-') as directory:
+        root = Path(directory).resolve()
+        make_install(root)
+        fx = Fixture(root)
+        for name, cfg in PROFILES.items():
+            fx.write(name, cfg)
+        for name in ('Broken', 'Not A Profile'):
+            (fx.profiles / name).mkdir()
+        (fx.profiles / 'Broken/fingerprint.json').write_text('{"seed": 1,}', encoding='utf-8')
+        yield root, env_for(root), fx
+
+
+def on_fresh_install(*checks):
+    """Runs checks that only need the service on an install directory of their own."""
+    with fresh_install() as (root, env, fx):
+        svc = Service(root, env)
+        try:
+            for check in checks:
+                check(svc, fx)
+        finally:
+            svc.stop()
+
+
+def windows():
+    for check in (window_check, single_window_check):
+        with fresh_install() as (root, env, fx):
+            check(root, env, fx.file('TEST_LAUNCHES'))
 
 
 def ops_check(svc, fx):
@@ -2320,7 +2341,7 @@ IDENTITY = r'''
 $ErrorActionPreference = 'Stop'
 $text = [IO.File]::ReadAllText($env:TEST_SERVICE)
 $from = $text.IndexOf('using System;')
-Add-Type -TypeDefinition $text.Substring($from, $text.IndexOf("'@", $from) - $from)
+Add-Type -ReferencedAssemblies System.Security -TypeDefinition $text.Substring($from, $text.IndexOf("'@", $from) - $from)
 [FingerprintBrowser.UiWindows]::GetIdentity([FingerprintBrowser.UiWindows]::MainWindow([int]$env:TEST_PID))
 '''
 
@@ -2394,7 +2415,6 @@ def engine_build_check():
         for folder in ('ui', 'data', 'check'):
             shutil.copytree(SOURCE / folder, root / folder)
         (root / 'data/engine_privacy_150.json').write_bytes(patch)
-        shutil.copytree(SOURCE / 'extensions', root / 'extensions', ignore=shutil.ignore_patterns('_metadata'))
         (root / 'wrapper.ps1').write_text(WRAPPER, encoding='utf-8-sig')
         (root / FILES['TEST_BIN']).mkdir()
         fx = Fixture(root)
@@ -2481,6 +2501,15 @@ PARITY_STEPS = [
     ('unpin', 'pinProfiles', [['形状丙'], None]),
     ('proxy', 'checkLocalProxy', ['socks5://127.0.0.1:7891']),
     ('proxy-bad', 'checkLocalProxy', ['ftp://127.0.0.1:1']),
+    # Its answer needs a proxy to log in to: compared in test_ui_proxy.py
+    ('exit-none', 'checkProxy', [{}]),
+    ('exit-bad', 'checkProxy', [{'remoteProxy': 'gate.example.com', 'remoteProxyUser': 'a:b', 'other': 1}]),
+    ('exit-unset', 'checkProxy', [{'name': '形状丙'}]),
+    ('exit-gone', 'checkProxy', [{'name': GONE}]),
+    ('own-proxy', 'updateProfile', ['形状丙', {'remoteProxy': 'socks5://gate.example.com:1080', 'remoteProxyUser': 'u', 'remoteProxyPassword': 'p'}]),
+    ('own-proxy-both', 'updateProfile', ['形状丙', {'localProxy': 'http://127.0.0.1:1'}]),
+    ('own-proxy-login', 'updateProfile', ['形状丙', {'remoteProxyUser': None, 'remoteProxyPassword': 'p'}]),
+    ('own-proxy-off', 'updateProfile', ['形状丙', {'remoteProxy': None}]),
     ('export', 'exportProfiles', [['形状丙']]),
     ('import-rename', 'importProfiles', ['@export', {'onConflict': 'rename', 'identity': 'regenerate'}]),
     ('import-skip', 'importProfiles', ['@export', {'onConflict': 'skip', 'identity': 'keep'}]),
@@ -2566,7 +2595,7 @@ def api_parity_check(svc, fx):
             for m in re.finditer(r'^    async (\w+)\(([^)]*)\)', mblock, re.M)}
     api = re.findall(r"^\s+(\w+): method\('(\w+)'\)", (SOURCE / 'ui/js/api.js').read_text('utf-8'), re.M)
     assert api and all(a == b for a, b in api), api
-    assert set(service) == set(mock) == {a for a, _ in api} and len(service) == 27, (sorted(service), sorted(mock), api)
+    assert set(service) == set(mock) == {a for a, _ in api} and len(service) == 28, (sorted(service), sorted(mock), api)
     assert service == mock, {k: (service[k], mock[k]) for k in service if service[k] != mock[k]}
     assert {m for _, m, _ in PARITY_STEPS} == set(service), 'every function is exercised'
 
@@ -2611,7 +2640,7 @@ def api_parity_check(svc, fx):
         problems += [f'{label}{d}' for d in shape_diff(shape(a['value']), shape(b['value']))]
     assert not problems, '\n'.join(problems)
     assert got['choices']['value']['brands'] == mocked['choices']['value']['brands'] == ['Chrome', 'Edge', '']
-    print(f'PASS: mock-api.js, api.js and $UiMethods list the same 27 functions and parameters; {len(PARITY_STEPS)} calls give '
+    print(f'PASS: mock-api.js, api.js and $UiMethods list the same 28 functions and parameters; {len(PARITY_STEPS)} calls give '
           'the same payload shapes, error codes and field names on the mock and the service')
 
 
@@ -2626,7 +2655,7 @@ process.stdout.write(JSON.stringify(names.map((n) => global.FP.rules.name(n))));
 '''
 
 
-def name_rule_parity_check(svc):
+def name_rule_parity_check(svc, fx):
     """ui/js/rules.js name() and the service (Get-UiNameError) accept and refuse the same names (run in node when available)."""
     node = shutil.which('node')
     if not node:
@@ -3063,5 +3092,24 @@ def urllib_open(url):
     return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url)
 
 
+# Every group has its own temporary install directory and does not depend on the others
+CHECKS = {
+    'service': service, 'windows': windows, 'operations': lambda: on_fresh_install(ops_check, import_check),
+    'parity': lambda: on_fresh_install(api_parity_check, name_rule_parity_check), 'network rule': lambda: network_rule_parity_check(),
+    'language rule': lambda: lang_rule_parity_check(), 'recycle bin': lambda: recycle_bin_function_check(), 'aliases': lambda: alias_check(),
+    'letter case': lambda: case_check(), 'batches': lambda: batch_identity_check(), 'engine build': lambda: engine_build_check(),
+}
+
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) == 2:  # python tests/test_ui_server.py operations
+        CHECKS[sys.argv[1]]()
+        sys.exit()
+    jobs = {name: subprocess.Popen([sys.executable, '-X', 'utf8', __file__, name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   creationflags=subprocess.CREATE_NO_WINDOW) for name in CHECKS}
+    with ThreadPoolExecutor(len(jobs)) as pool:
+        output = dict(zip(jobs, pool.map(lambda job: job.communicate()[0].decode('utf-8', 'replace').rstrip(), jobs.values())))
+    for text in output.values():
+        print(text, flush=True)
+    failed = [name for name, job in jobs.items() if job.returncode]
+    assert not failed, f'failed: {failed}'
+    print('All UI service checks passed. No real browser profile was used.')

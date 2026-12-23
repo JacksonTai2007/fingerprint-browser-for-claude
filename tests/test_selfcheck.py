@@ -118,7 +118,7 @@ def write_preferences(data):
 class Browser:
     """无头浏览器：全新临时 user-data-dir、死代理；url 放在 -- 之后，与启动器一样。"""
 
-    def __init__(self, chrome, switches, url, extension=False):
+    def __init__(self, chrome, switches, url):
         self.temp = Path(tempfile.mkdtemp(prefix='fp-selfcheck-'))
         self.process = None
         self.cdp = None
@@ -127,11 +127,6 @@ class Browser:
         args = [str(chrome), '--headless=new', f'--user-data-dir={data}', '--no-first-run', '--no-default-browser-check',
                 '--profile-directory=Default', '--disable-quic', '--proxy-server=http://127.0.0.1:9',
                 '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', *switches]
-        if extension:
-            # 复制一份防护扩展，避免浏览器往仓库目录里写东西
-            copy_dir = self.temp / 'claude-privacy'
-            shutil.copytree(ROOT / 'extensions' / 'claude-privacy', copy_dir)
-            args.append(f'--load-extension={copy_dir}')
         args += ['--', url]
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -726,7 +721,7 @@ def launcher_plans(kernel_dir, version, profiles):
     """profiles: { 环境名: fingerprint.json }。临时安装目录（名字带空格、# 和中文，体检页网址要转义）里放 fp.ps1、data\\、
     check\\、ui\\css\\tokens.css 和扩展；chromium-privacy-150 是假目录（占位 chrome.exe，从不执行），版本清单和语言包名
     与真实内核相同。产出 { 环境名: (内核参数, Expected, 体检页网址) 或 (None, 错误类别, 错误信息) }，浏览器在这个目录
-    还在时打开网址；内核参数去掉了 --user-data-dir / --load-extension（由 Browser 换成自己的临时目录和扩展副本）。"""
+    还在时打开网址；内核参数去掉了 --user-data-dir（由 Browser 换成自己的临时目录）。"""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from test_launcher import case, install_wrapper, make_engine, probe
     locales = sorted(p.stem for p in (kernel_dir / 'locales').glob('*.pak'))
@@ -735,7 +730,7 @@ def launcher_plans(kernel_dir, version, profiles):
         make_engine(root, 'chromium')
         make_engine(root, 'chromium-privacy-150', locales=locales, version=version)
         shutil.copy2(ROOT / 'fp.ps1', root / 'fp.ps1')
-        for folder in ('extensions', 'data', 'check'):
+        for folder in ('data', 'check'):
             shutil.copytree(ROOT / folder, root / folder, ignore=shutil.ignore_patterns('_metadata'))
         (root / 'ui' / 'css').mkdir(parents=True)
         shutil.copy2(ROOT / 'ui' / 'css' / 'tokens.css', root / 'ui' / 'css' / 'tokens.css')
@@ -758,8 +753,8 @@ def launcher_plans(kernel_dir, version, profiles):
             url, encoded = value['Url'], value['Url'][len(page):]
             assert url.startswith(page) and re.fullmatch(r'[A-Za-z0-9_-]+', encoded), (url, page)
             expected = json.loads(base64.urlsafe_b64decode(encoded + '=' * (-len(encoded) % 4)).decode('utf-8'))
-            switches = [a for a in value['Args'] if not a.startswith(('--user-data-dir=', '--load-extension='))]
-            assert len(switches) == len(value['Args']) - 2 and not any(re.search(r'[\s"]', a) for a in switches), value['Args']
+            switches = [a for a in value['Args'] if not a.startswith('--user-data-dir=')]
+            assert len(switches) == len(value['Args']) - 1 and not any(re.search(r'[\s"]', a) for a in switches), value['Args']
             out[name] = (switches, expected, url)
         yield out
 
@@ -817,7 +812,7 @@ def kernel_cases(chrome, plans, expected, wrong):
     # (a) 一致的自然模式环境，gpu real
     assert '--disable-spoofing=canvas,audio,clientrects,gpu' in switches, switches
     assert f'--fingerprint-brand-version={expected["fullVersion"]}' in switches, switches
-    with Browser(chrome, switches, url, extension=True) as browser:
+    with Browser(chrome, switches, url) as browser:
         state = browser.wait_check()
         got = statuses(state)
         assert 'warn' not in got.values(), f'一致的环境出现 warn：{describe(state)}'
@@ -861,7 +856,7 @@ def kernel_cases(chrome, plans, expected, wrong):
     seeded_switches, seeded, seeded_url = plans[key]
     assert seeded == dict(expected, gpu='seed', webgl=profile), f'启动器的 webgl 档案不是 {profile}：{seeded}'
     assert '--disable-spoofing=canvas,audio,clientrects' in seeded_switches and f'--fingerprint={seed}' in seeded_switches, seeded_switches
-    with Browser(chrome, seeded_switches, seeded_url, extension=True) as browser:
+    with Browser(chrome, seeded_switches, seeded_url) as browser:
         state = browser.wait_check()
         got = statuses(state)
         assert got['gpu.vendorMatch'] == 'warn', describe(state, ['gpu.vendorMatch'])
@@ -874,7 +869,7 @@ def kernel_cases(chrome, plans, expected, wrong):
     typo = dict(expected, timezone=wrong)
     typo_switches = [f'--timezone={wrong}' if a.startswith('--timezone=') else a for a in switches]
     assert typo_switches != switches
-    with Browser(chrome, typo_switches, check_url(typo), extension=True) as browser:
+    with Browser(chrome, typo_switches, check_url(typo)) as browser:
         state = browser.wait_check()
         got = statuses(state)
         assert got['tz.fallback'] == 'warn', describe(state, ['tz.fallback'])
@@ -884,7 +879,7 @@ def kernel_cases(chrome, plans, expected, wrong):
     print(f'内核 (c) 时区 {wrong}：启动器拒绝（INVALID_CONFIG）；直接传给内核时 tz.fallback = warn（网页看到 {state["observed"]["intl"]["timeZone"]}）')
 
     # (d) 不带预期值：只显示采集结果，所有比对项都是 na
-    with Browser(chrome, switches, check_url(), extension=True) as browser:
+    with Browser(chrome, switches, check_url()) as browser:
         state = browser.wait_check()
         got = statuses(state)
         bad = [r for r in RULE_IDS if got[r] != 'na']

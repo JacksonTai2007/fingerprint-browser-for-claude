@@ -1,7 +1,8 @@
 ﻿<#
 指纹浏览器 for Claude
-选择已有环境直接启动；N 新建。所有环境自动加载同一套隐私保护。
-网络默认跟随 Windows 系统代理 / TUN；环境可用 localProxy 指定本机代理端口（失效即断网）。不改系统代理、DNS、路由或时区。
+选择已有环境直接启动；N 新建。所有环境用同一套隐私设置。
+网络默认跟随 Windows 系统代理 / TUN；环境可用 remoteProxy 指定自己的代理（可带账号密码），或用 localProxy 指定本机代理端口
+（都是失效即断网）。不改系统代理、DNS、路由或时区。
 旧 fingerprint.json 中的 proxy 字段仅作历史数据保留，不再读取或应用。
 
   .\fp.ps1 -Name 环境01
@@ -18,7 +19,8 @@ Device-Memory 请求头一致；CPU 线程数取常见值。新环境把这些�
 已有环境按种子派生、不改写配置文件。
 
 fingerprint.json 还可以设（缺失时启动参数与以前逐字节相同）：gpu（real 真实显卡 / seed 按种子档案）、
-fullVersion（engine 完整版本号与内核一致 / seed 按种子）、localProxy、requireProxy（没有也管 HTTPS 的系统代理（设了 PAC 时不算）、
+fullVersion（engine 完整版本号与内核一致 / seed 按种子）、remoteProxy 加 remoteProxyUser 和 remoteProxyPassword（HTTP / HTTPS / SOCKS5
+代理和它的账号密码；密码只存加密后的值，在界面里填写）、localProxy、requireProxy（没有也管 HTTPS 的系统代理（设了 PAC 时不算）、
 也没有接管外网路由的 TUN 就不打开，见 Get-FpDirectRisk）、
 engine（固定使用的内核，不存在时不回退）。时区和语言必须是内核认识的值（data\timezones.txt、内核 locales\），
 否则拒绝启动：内核遇到不认识的值会悄悄回落到本机时区 / 区域。每次启动后写 profiles\<名称>\state.json。
@@ -57,11 +59,11 @@ trap {
 
 $Root        = $PSScriptRoot
 $ProfilesDir = Join-Path $Root 'profiles'
-$PrivacyExtension = Join-Path $Root 'extensions\claude-privacy'
 $DataDir     = Join-Path $Root 'data'
 $CanvasChrome = Join-Path $Root 'chromium-canvas-fixed-150\chrome.exe'
 $FullFixedChrome = Join-Path $Root 'chromium-canvas-font-fixed-150\chrome.exe'
 $PrivacyChrome = Join-Path $Root 'chromium-privacy-150\chrome.exe'
+$RelayExe    = Join-Path $Root 'FingerprintProxy.exe'
 
 function New-FpError([string]$Code, [string]$Message) {
     # 带类别的异常：命令行照常打印 $Message；图形界面的本机服务按类别回报
@@ -167,11 +169,6 @@ $NaturalMode     = $AutoEngine.NaturalMode
 $EngineLabel     = $AutoEngine.Label
 
 if (-not (Test-Path -LiteralPath $Chrome)) { throw "没有找到可用的内核（$Root 下没有 $($FpEngineIds -join '、') 中的任何一个）。请重新运行安装程序。" }
-foreach ($file in @('manifest.json', 'rules.json')) {
-    if (-not (Test-Path -LiteralPath (Join-Path $PrivacyExtension $file))) {
-        throw "缺少内置防护文件 $file，请重新运行安装程序；未启动浏览器。"
-    }
-}
 # 时区名单（随安装程序一起安装）：缺了就无法校验时区。显卡档案 data\gpu_profiles_150.json 只用来给自检页算 WebGL 预期值，
 # 缺了或读不了时照常启动，只提醒（见 Get-FpGpuProfile）。
 foreach ($file in @('timezones.txt')) {
@@ -607,6 +604,205 @@ function Get-FpSharedExitProfiles($Processes, [string]$Proxy, [string]$ExceptDir
     return [string[]]$names.ToArray()
 }
 
+# ---------- 自己的代理（remoteProxy）：由 FingerprintProxy.exe 登录并转发（packaging\launcher\Relay.cs） ----------
+# Chromium 的 --proxy-server 不能带账号密码，也不会登录 SOCKS5：打开环境前先启动转发程序，它登录成功后在 127.0.0.1 的随机端口上
+# 接这个环境的浏览器，浏览器退出后它也退出。登录不上就不打开；中途断了，网页打不开，不会改走别的路。
+# 计划里的占位：端口要等转发程序启动后才知道，由 Start-FingerprintProfile 换成真的
+$FpRelaySwitch = '--proxy-server=socks5://127.0.0.1:0'
+# 登录时请代理连一下的地址（只接通，不发数据）；「检测代理」经代理取这两个网址，看出口 IP 和时区
+$FpProbeTarget = 'www.cloudflare.com:443'
+$FpExitUrls = @('https://ipinfo.io/json', 'https://www.cloudflare.com/cdn-cgi/trace')
+$FpRelayLimitMs = 60000
+# 代理密码只存 Windows 用当前用户加密（DPAPI）后的值，前面加 dpapi:；换电脑或换 Windows 账户后解不开。界面的本机服务用同一个附加值加密
+$FpSecretEntropy = [Text.Encoding]::UTF8.GetBytes('FingerprintBrowser.RemoteProxy.v1')
+
+function Get-FpRemoteProxy($Value) {
+    # remoteProxy 拆成 { Url, Scheme, Host, Port }，不合规则返回 $null（与 ui\js\rules.js 的 parseRemoteProxy 同一规则）：
+    # http / https / socks5 加域名、IPv4 或 [IPv6]，再加端口。里面不能有账号密码：它们单独存，不会跟着地址出现在提醒和导出文件里
+    if ($Value -isnot [string] -or $Value -cnotmatch '^(http|https|socks5)://([^\s/@]+):([1-9][0-9]{0,4})\z') { return $null }
+    $scheme = $Matches[1]
+    $name = $Matches[2]
+    $port = [int]$Matches[3]
+    $ip = $null
+    if ($port -gt 65535) { return $null }
+    if ($name -cmatch '^\[([0-9A-Fa-f:.]+)\]\z') {
+        if (-not [Net.IPAddress]::TryParse($Matches[1], [ref]$ip) -or $ip.AddressFamily -ne 'InterNetworkV6') { return $null }
+    } elseif ($name -match '^[0-9.]+\z') {
+        if ($name -notmatch '^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}\z') { return $null }
+    } elseif ($name.Length -gt 253 -or $name -cnotmatch '^[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(\.[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*\z') { return $null }
+    return [pscustomobject]@{ Url = $Value; Scheme = $scheme; Host = $name; Port = $port }
+}
+
+function Test-FpProxyUser($Value) {
+    # 代理账号：返回 '' 或错误提示。SOCKS5 最长 255 个字节；HTTP 的登录格式是“账号:密码”，账号里不能有冒号
+    if ($Value -isnot [string] -or $Value -eq '') { return '代理账号必须是文字' }
+    if ($Value -match '\p{Cc}') { return '代理账号不能包含控制字符' }
+    if ($Value.Contains(':')) { return '代理账号不能包含冒号' }
+    if ([Text.Encoding]::UTF8.GetByteCount($Value) -gt 255) { return '代理账号最多 255 个字节' }
+    return ''
+}
+
+function Test-FpProxySecret($Value) {
+    # 存下来的代理密码：dpapi: 加 Base64（界面的本机服务加密后写入，见 fp-ui.ps1）
+    return ($Value -is [string] -and $Value.Length -le 4096 -and $Value -cmatch '^dpapi:[A-Za-z0-9+/]{16,}={0,2}\z')
+}
+
+function Get-FpProxyLogin($Config) {
+    # 配置里的代理 { Url, Scheme, Host, Port, User, Secret, Key }，没有设时返回 $null；值不对抛 INVALID_CONFIG（不带环境名）。
+    # Key 用来判断两个环境是不是同一个代理的同一个账号
+    if ($null -eq $Config.remoteProxy -or ($Config.remoteProxy -is [string] -and $Config.remoteProxy -eq '')) { return $null }
+    $proxy = Get-FpRemoteProxy $Config.remoteProxy
+    if (-not $proxy) {
+        # 手改进去的地址里可能有账号密码：不把原值写进提示
+        throw (New-FpError 'INVALID_CONFIG' 'remoteProxy 无效。只能是 http://、https:// 或 socks5:// 加“主机:端口”（端口 1–65535），账号密码要单独填写；请在界面的编辑页重新填写代理。')
+    }
+    $user = [string]$Config.remoteProxyUser
+    $secret = [string]$Config.remoteProxyPassword
+    if ($null -ne $Config.remoteProxyUser -and -not ($Config.remoteProxyUser -is [string] -and $user -eq '')) {
+        $why = Test-FpProxyUser $Config.remoteProxyUser
+        if ($why) { throw (New-FpError 'INVALID_CONFIG' "remoteProxyUser 无效：$why。") }
+    }
+    if ($null -ne $Config.remoteProxyPassword -and -not ($Config.remoteProxyPassword -is [string] -and $secret -eq '')) {
+        if (-not (Test-FpProxySecret $Config.remoteProxyPassword)) { throw (New-FpError 'INVALID_CONFIG' 'remoteProxyPassword 无效：这里只能是加密后的值，请在界面的编辑页填写代理密码。') }
+        if (-not $user) { throw (New-FpError 'INVALID_CONFIG' '有代理密码但没有账号，请在界面的编辑页重新填写代理。') }
+    }
+    $proxy | Add-Member -NotePropertyMembers @{ User = $user; Secret = $secret; Key = "$($proxy.Url.ToLowerInvariant())|$user" }
+    return $proxy
+}
+
+function Get-FpFrontProxy($Net, $Proxy) {
+    # 去连上游代理时先经过的系统代理（http://主机:端口），没有时为 ''。很多网络直接连不到境外的代理服务器；网站看到的始终是上游代理的出口。
+    # 只用手动设置的 HTTP 代理（按协议写时取 https=，其次 http=；不用 socks= 和 PAC）；上游代理在本机或局域网时不经过它。
+    # 经过它连不通时，转发程序会改试直接连
+    if ($null -eq $Net -or $Net.SystemProxy -ne $true) { return '' }
+    $name = $Proxy.Host.ToLowerInvariant()
+    if ($name -match '^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.)' -or $name -match '^\[(::1|f[cd]|fe80)' -or $name -notmatch '[.:]') { return '' }
+    $server = "$($Net.ProxyServer)".Trim()
+    if ($server.Contains('=')) {
+        $byName = @{}
+        foreach ($entry in $server.Split(';')) { $k, $v = $entry.Split('=', 2); if ($v) { $byName[$k.Trim().ToLowerInvariant()] = $v.Trim() } }
+        $server = if ($byName['https']) { $byName['https'] } else { [string]$byName['http'] }
+    }
+    $server = $server -replace '^http://', '' -replace '/$', ''
+    $front = Get-FpRemoteProxy "http://$server"
+    if (-not $front -or ($front.Host -eq $Proxy.Host -and $front.Port -eq $Proxy.Port)) { return '' }
+    return $front.Url
+}
+
+# 测试包装可以先定义同名的 Start-FpRelay、Receive-FpRelay、Stop-FpRelay 替换这三个（只在未定义时定义）。
+if (-not (Get-Command Start-FpRelay -ErrorAction SilentlyContinue)) {
+    function Start-FpRelay($Proxy, [string]$Via, [string]$Data, [string[]]$Urls) {
+        # 启动转发程序，返回 { Process, Map, Done, Clock }，结果用 Receive-FpRelay 取。给 -Data 时登录代理并接这个环境的浏览器；
+        # 给 -Urls 时只经代理取这些网址。账号密码放在只有当前用户打得开的共享内存里交给它（它读完就清掉），不在命令行上
+        if (-not (Test-Path -LiteralPath $RelayExe -PathType Leaf)) { throw (New-FpError 'PROXY_DOWN' '缺少代理转发程序 FingerprintProxy.exe，请重新运行安装程序。') }
+        $encode = { param([string]$Text) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Text)) }
+        $lines = New-Object 'System.Collections.Generic.List[string]'
+        $lines.Add('server=' + (& $encode $Proxy.Url))
+        $lines.Add('probe=' + (& $encode $FpProbeTarget))
+        if ($Via) { $lines.Add('via=' + (& $encode $Via)) }
+        if ($Proxy.User) { $lines.Add('user=' + (& $encode $Proxy.User)) }
+        if ($Proxy.Secret) {
+            Add-Type -AssemblyName System.Security
+            $secret = $null
+            try { $secret = [Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($Proxy.Secret.Substring(6)), $FpSecretEntropy, 'CurrentUser') }
+            catch { throw (New-FpError 'INVALID_CONFIG' '保存的代理密码解不开（换过电脑或 Windows 账户就会这样），请在编辑页重新填写代理密码。') }
+            $lines.Add('password=' + [Convert]::ToBase64String($secret))
+        }
+        foreach ($u in $Urls) { $lines.Add('url=' + (& $encode $u)) }
+        $bytes = [Text.Encoding]::ASCII.GetBytes(($lines -join "`n") + "`n")
+        $name = 'FingerprintProxy.' + [guid]::NewGuid().ToString('N')
+        $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew($name, 65536)
+        $done = New-Object Threading.EventWaitHandle $false, ([Threading.EventResetMode]::ManualReset), "$name.done"
+        try {
+            $stream = $map.CreateViewStream()
+            try {
+                $stream.Write([BitConverter]::GetBytes([int]$bytes.Length), 0, 4)
+                $stream.Write($bytes, 0, $bytes.Length)
+            } finally { $stream.Dispose() }
+            $what = if ($Urls) { "check $name" } else { "serve $name `"$Data`"" }
+            $process = Start-Process -FilePath $RelayExe -ArgumentList $what -WorkingDirectory $Root -PassThru
+        } catch { $map.Dispose(); $done.Dispose(); throw }
+        return [pscustomobject]@{ Process = $process; Map = $map; Done = $done; Clock = [Diagnostics.Stopwatch]::StartNew() }
+    }
+    function Receive-FpRelay($Relay, [int]$WaitMs = 0) {
+        # 转发程序的回答（键值表：ok、port、via、warn、detail…，或 error、detail）；还没有回答时返回 $null。它意外退出或超过时限按出错算
+        if (-not $Relay.Done.WaitOne($WaitMs)) {
+            if (-not $Relay.Process.HasExited -and $Relay.Clock.ElapsedMilliseconds -lt $FpRelayLimitMs) { return $null }
+            if (-not $Relay.Done.WaitOne(0)) { Stop-FpRelay $Relay; return @{ error = 'INTERNAL'; detail = '没有回应' } }
+        }
+        $reply = @{}
+        $stream = $Relay.Map.CreateViewStream()
+        try {
+            $size = New-Object byte[] 4
+            [void]$stream.Read($size, 0, 4)
+            $bytes = New-Object byte[] ([BitConverter]::ToInt32($size, 0))
+            [void]$stream.Read($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose(); $Relay.Map.Dispose(); $Relay.Done.Dispose() }
+        foreach ($line in [Text.Encoding]::ASCII.GetString($bytes).Split("`n")) {
+            $k = $line.IndexOf('=')
+            if ($k -gt 0) { $reply[$line.Substring(0, $k)] = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line.Substring($k + 1))) }
+        }
+        return $reply
+    }
+    function Stop-FpRelay($Relay) {
+        # 不要它了（没能打开浏览器，或检测被取消）
+        try { $Relay.Process.Kill() } catch {}
+        $Relay.Map.Dispose()
+        $Relay.Done.Dispose()
+    }
+}
+
+function Get-FpRelayMessage($Reply, $Proxy) {
+    # 转发程序回答的原因换成给人看的说明；warn 和 error 用同一套代号（Relay.cs 的 RelayException）
+    $code = if ($Reply['error']) { $Reply['error'] } else { $Reply['warn'] }
+    $label = @{ http = 'HTTP'; https = 'HTTPS'; socks5 = 'SOCKS5' }
+    $at = "$($Proxy.Host):$($Proxy.Port)"
+    $more = if ($Reply['detail']) { "（$($Reply['detail'])）" } else { '' }
+    switch -CaseSensitive ($code) {
+        'DNS' { return "找不到代理服务器 $($Proxy.Host)：域名解析不到，请检查地址" }
+        'CONNECT' { return "连不上代理 ${at}：对方拒绝了连接，或网络不通，请检查地址和端口" }
+        'TIMEOUT' { return "连不上代理 ${at}：一直没有回应，请检查地址和端口，以及现在的网络能不能连到它" }
+        'SILENT' { return "代理 $at 连上了，但一直没有回应：类型可能选错了，或代理服务有问题" }
+        'CLOSED' { return "代理 $at 连上后马上断开了：端口或类型可能不对，或它只放行白名单里的 IP" }
+        'PROTOCOL' { return "$at 的回应不像 $($label[$Proxy.Scheme]) 代理$($more)：请检查端口、代理类型和账号的写法" }
+        'TYPE' { return "$at 是 $($label[$Reply['detail']]) 代理，不是 $($label[$Proxy.Scheme])：请把类型改成 $($label[$Reply['detail']])" }
+        'TLS' { return "HTTPS 代理 $at 的证书不受信任，没有登录" }
+        'AUTH' { return "代理 $at 拒绝了账号或密码$more" }
+        'AUTH_REQUIRED' { return "代理 $at 要账号密码，还没有填$more" }
+        'NO_LOGIN' { return "代理 $at 不收账号密码，多半是按 IP 白名单放行：去掉账号密码再试" }
+        'PAYMENT' { return "代理 $at 说要付费$($more)：流量或套餐可能已经用完" }
+        'TARGET' { return "代理 $at 能登录，但没能连到测试网站$($more)：这个节点可能暂时不可用" }
+        'DENIED' { return "代理 $at 能登录，但不允许访问测试网站$more" }
+        'MITM' { return "代理 $at 在拦截 HTTPS（网站的证书被换掉了）：不要用它登录账号" }
+    }
+    return "代理转发程序出错（$code $($Reply['detail'])）"
+}
+
+function Start-FpProfileRelay($Plan, $Net) {
+    # 给环境启动转发程序（计划来自 Get-FpLaunchPlan）。Key 记下用的是哪个代理：真正打开浏览器前再核对一次配置没有变
+    $n = if ($null -ne $Net) { $Net } else { Get-NetworkProxySummary }
+    $relay = Start-FpRelay $Plan.RemoteProxy (Get-FpFrontProxy $n $Plan.RemoteProxy) $Plan.Data
+    $relay | Add-Member -NotePropertyMembers @{ Key = "$($Plan.RemoteProxy.Key)|$($Plan.RemoteProxy.Secret)"; Reply = $null } -Force
+    return $relay
+}
+
+function Get-FpSharedProxyProfiles($Processes, [string]$Key, [string]$ExceptDir) {
+    # 正在运行、用同一个代理同一个账号的其他环境（按它们的配置比较；命令行里只有各自转发程序的端口）
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    $root = [IO.Path]::GetFullPath($ProfilesDir).TrimEnd('\')
+    $self = [IO.Path]::GetFullPath($ExceptDir).TrimEnd('\')
+    foreach ($p in @($Processes)) {
+        $line = [string]$p.CommandLine
+        $m = [regex]::Match($line, '--user-data-dir="([^"]+)"')
+        if (-not $m.Success -or $line -match '\s--type=') { continue }
+        try { $dir = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($m.Groups[1].Value).TrimEnd('\')) } catch { continue }
+        if ([IO.Path]::GetDirectoryName($dir) -ne $root -or $dir -eq $self -or $names.Contains([IO.Path]::GetFileName($dir))) { continue }
+        try { $other = Get-FpProxyLogin (Read-Config $dir) } catch { continue }
+        if ($other -and $other.Key -ceq $Key) { $names.Add([IO.Path]::GetFileName($dir)) }
+    }
+    return [string[]]$names.ToArray()
+}
+
 function Read-FpLaunchState([string]$Dir) {
     # profiles\<名称>\state.json → { lastLaunched, engine, engineVersion }；读不了或格式不对返回 $null（当作没有）
     try {
@@ -813,7 +1009,7 @@ $TimezonePresets = @{
 
 # ---------- 读取 / 校验环境配置并组装启动参数（命令行、图形界面和自检页共用） ----------
 function Get-FpLaunchPlan {
-    # 返回 { Config, Dir, Data, Engine, Args, Expected, IsNew }，另带 Save、Identity、Warnings、LocalProxy、ProxyPort、
+    # 返回 { Config, Dir, Data, Engine, Args, Expected, IsNew }，另带 Save、Identity、Warnings、LocalProxy、ProxyPort、RemoteProxy、
     # RequireProxy 给 Start-FingerprintProfile。只做读取和校验：不写文件、不连端口、不启动进程；
     # 任何检查不通过都抛出带类别的异常。Expected 是给自检页的预期值，不含种子和环境名。
     [CmdletBinding()]
@@ -926,6 +1122,11 @@ function Get-FpLaunchPlan {
         }
         $localProxy = $cfg.localProxy
     }
+    $remote = $null
+    try { $remote = Get-FpProxyLogin $cfg } catch { throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中 $($_.Exception.Message)") }
+    if ($remote -and $localProxy) {
+        throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中同时有 remoteProxy 和 localProxy：只能用一个，请在界面的编辑页重新选择出口。")
+    }
     if ($null -ne $cfg.requireProxy -and $cfg.requireProxy -isnot [bool]) {
         throw (New-FpError 'INVALID_CONFIG' "环境「$Name」的 fingerprint.json 中 requireProxy 无效：$($cfg.requireProxy)。只能是 true 或 false。")
     }
@@ -1010,16 +1211,16 @@ function Get-FpLaunchPlan {
     }
     # 本机代理：失效即断网（连不上时 Chromium 直接报错，不会改走系统代理）；不加 bypass 列表，回环地址本来就直连。
     if ($localProxy) { $a += "--proxy-server=$localProxy" }
-    # 公共启动路径使已有和新增环境都加载防护，不依赖环境名称。
-    $a += "--load-extension=`"$PrivacyExtension`""
+    # 自己的代理：浏览器连本机的转发程序，端口在启动时才知道
+    if ($remote) { $a += $FpRelaySwitch }
     if ($Url) { $a += '--'; $a += $Url }
 
     if (-not $engine.CanvasRepaired) {
         $warnings.Add($(if ($cfg.engine) { '这个环境固定使用原版内核：Canvas 伪装已禁用。' }
                         else { '尚未安装最新内核：这次用原版内核打开，并禁用有缺陷的 Canvas 伪装。请在界面的「内核」页安装最新内核，或重新运行安装程序。' }))
     }
-    # 本机代理环境不出系统代理 / TUN 提醒：它不走系统代理
-    foreach ($warn in (Get-ConsistencyWarnings $cfg $(if ($localProxy) { $null } else { $Net }))) {
+    # 有自己的代理或本机代理的环境不出系统代理 / TUN 提醒：网站看到的不是系统代理的出口
+    foreach ($warn in (Get-ConsistencyWarnings $cfg $(if ($localProxy -or $remote) { $null } else { $Net }))) {
         $warnings.Add($warn)
     }
     if ($cfg.brand -and $cfg.brand -cnotin 'Chrome', 'Edge') {
@@ -1061,24 +1262,25 @@ function Get-FpLaunchPlan {
         localProxy          = $localProxy
     }
 
-    # 兜底：除两个手工加了引号的路径参数外，任何参数都不得含空白、引号或控制字符
+    # 兜底：除手工加了引号的 --user-data-dir 外，任何参数都不得含空白、引号或控制字符
     # （Start-Process 按空格拆开参数，NUL 会截断整条命令行）。全部通过后才写首选项、保存配置。
     foreach ($arg in $a) {
-        if ($arg -cmatch '^--(user-data-dir|load-extension)="[^"\p{Cc}]+"\z') { continue }
+        if ($arg -cmatch '^--user-data-dir="[^"\p{Cc}]+"\z') { continue }
         if ($arg -match '[\s"\p{Cc}]') { throw (New-FpError 'INVALID_CONFIG' "启动参数含空白、引号或控制字符，已拒绝启动：$arg") }
     }
     return [pscustomobject]@{
         Config = $cfg; Dir = $dir; Data = $data; Engine = $engine; Args = [string[]]$a; Expected = $expected; IsNew = $isNew
         Save = [bool]($isNew -or $Seed -or $Timezone -or $Lang -or $Platform -or $Brand)
         Identity = [string[]]$identity; Warnings = [string[]]$warnings.ToArray()
-        LocalProxy = $localProxy; ProxyPort = $proxyPort; RequireProxy = ($cfg.requireProxy -eq $true)
+        LocalProxy = $localProxy; ProxyPort = $proxyPort; RemoteProxy = $remote; RequireProxy = ($cfg.requireProxy -eq $true)
     }
 }
 
 # ---------- 检查运行状态和网络后启动（命令行与图形界面共用） ----------
 function Start-FingerprintProfile {
-    # 返回 { IsNew, Seed, Identity, Engine, LocalProxy }。提醒用 Write-Warning 输出，图形界面用 -WarningVariable 收集；
+    # 返回 { IsNew, Seed, Identity, Engine, LocalProxy, RemoteProxy }。提醒用 Write-Warning 输出，图形界面用 -WarningVariable 收集；
     # 任何检查不通过都抛出带类别的异常，此时不启动、不写首选项、不改配置。
+    # -Relay：图形界面先启动好、已经收到回答的转发程序（Start-FpProfileRelay）；没有给而环境需要时在这里启动并等它登录代理。
     [CmdletBinding()]
     param(
         [string]$Name,
@@ -1088,14 +1290,33 @@ function Start-FingerprintProfile {
         [string]$Brand,
         [long]$Seed = 0,
         [string[]]$Url,
-        $Net
+        $Net,
+        $Relay
     )
     $plan = Get-FpLaunchPlan -Name $Name -Timezone $Timezone -Lang $Lang -Platform $Platform -Brand $Brand -Seed $Seed -Url $Url -Net $Net
     $cfg = $plan.Config
     $procs = @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'")
     $running = $procs | Where-Object { $_.CommandLine -match [regex]::Escape($plan.Data) }
     if ($running) { throw (New-FpError 'RUNNING' "请先关闭环境「$Name」的浏览器窗口，再重新启动以应用隐私设置。") }
-    if ($plan.ProxyPort) {
+    # 界面登录代理的时候配置改过（换了代理、改成别的出口）：那次登录不算数
+    if ($Relay -and (-not $plan.RemoteProxy -or $Relay.Key -cne "$($plan.RemoteProxy.Key)|$($plan.RemoteProxy.Secret)")) {
+        throw (New-FpError 'PROXY_DOWN' "环境「$Name」的代理刚刚改过，请重新打开。")
+    }
+    if ($plan.RemoteProxy) {
+        # 失效即断网：登录不上代理就不启动
+        if (-not $Relay) {
+            Write-Host "正在登录代理 $($plan.RemoteProxy.Url) …" -ForegroundColor DarkGray
+            $Relay = Start-FpProfileRelay $plan $Net
+            while ($null -eq $Relay.Reply) { $Relay.Reply = Receive-FpRelay $Relay 200 }
+        }
+        if (-not $Relay.Reply['ok']) {
+            throw (New-FpError 'PROXY_DOWN' "$(Get-FpRelayMessage $Relay.Reply $plan.RemoteProxy)。没有打开：失效即断网，不会改走系统代理")
+        }
+        $placed = @($plan.Args | Where-Object { $_ -ceq $FpRelaySwitch }).Count
+        if ($placed -ne 1 -or "$($Relay.Reply['port'])" -notmatch '^[1-9][0-9]{0,4}\z') { throw '代理转发程序没有给出端口，没有打开' }
+        $plan.Args = [string[]]@($plan.Args | ForEach-Object { if ($_ -ceq $FpRelaySwitch) { "--proxy-server=socks5://127.0.0.1:$($Relay.Reply['port'])" } else { $_ } })
+    }
+    elseif ($plan.ProxyPort) {
         # 失效即断网：端口没有在监听就不启动
         if (-not (Test-FpLocalPort $plan.ProxyPort)) {
             throw (New-FpError 'PROXY_DOWN' "本机代理端口 $($plan.ProxyPort) 没有在监听：失效即断网，不会改走系统代理")
@@ -1112,6 +1333,10 @@ function Start-FingerprintProfile {
     if ($plan.ProxyPort) {
         foreach ($other in (Get-FpSharedExitProfiles $procs $plan.LocalProxy $plan.Dir)) { $warnings.Add("与正在运行的「$other」共用出口") }
     }
+    if ($plan.RemoteProxy) {
+        if ($Relay.Reply['warn']) { $warnings.Add("$(Get-FpRelayMessage $Relay.Reply $plan.RemoteProxy)。环境已打开，网页可能暂时打不开") }
+        foreach ($other in (Get-FpSharedProxyProfiles $procs $plan.RemoteProxy.Key $plan.Dir)) { $warnings.Add("与正在运行的「$other」用同一个代理账号，出口可能相同") }
+    }
     foreach ($w in $warnings) { Write-Warning $w }
     if ($plan.Engine.NaturalMode) {
         $primaryLang = $cfg.lang.Split('-')[0].ToLowerInvariant()
@@ -1119,6 +1344,8 @@ function Start-FingerprintProfile {
             Write-Host ("  提示：Windows 里没有 {0} 语音，网页看到的语音列表为空（不再暴露其他语言的语音）。如需更像真实系统，可在 设置 > 时间和语言 > 语音 中添加 {0} 语音。" -f $cfg.lang) -ForegroundColor DarkGray
         }
     }
+    # 转发程序等不到浏览器，一分钟后自己退出（例如界面一直忙着别的事）；也可能被结束了：打开也上不了网
+    if ($plan.RemoteProxy -and $Relay.Process.HasExited) { throw (New-FpError 'PROXY_DOWN' "代理转发程序已经退出，没有打开环境「$Name」，请再打开一次。") }
     if ($plan.IsNew) { [void][IO.Directory]::CreateDirectory($plan.Dir) }
     Protect-Profile $plan.Data
     if ($plan.Save) {
@@ -1127,7 +1354,8 @@ function Start-FingerprintProfile {
     Start-Process -FilePath $plan.Engine.Chrome -ArgumentList $plan.Args -WorkingDirectory (Split-Path $plan.Engine.Chrome)
     try { Write-FpLaunchState $plan.Dir $plan.Engine $plan.Expected.engine.version }
     catch { Write-Warning "已启动，但没能写入 state.json：$($_.Exception.Message)" }
-    return [pscustomobject]@{ IsNew = $plan.IsNew; Seed = $cfg.seed; Identity = $plan.Identity; Engine = $plan.Engine.Id; LocalProxy = $plan.LocalProxy }
+    return [pscustomobject]@{ IsNew = $plan.IsNew; Seed = $cfg.seed; Identity = $plan.Identity; Engine = $plan.Engine.Id; LocalProxy = $plan.LocalProxy
+                              RemoteProxy = $(if ($plan.RemoteProxy) { $plan.RemoteProxy.Url } else { '' }) }
 }
 
 if ($Ui) {
@@ -1268,5 +1496,6 @@ if ($Interactive) {
 $launched = Start-FingerprintProfile -Name $Name -Timezone $Timezone -Lang $Lang -Platform $Platform -Brand $Brand -Seed $Seed -Url $Url -Net $NetSummary
 $state = if ($launched.IsNew) { '新建并启动' } else { '启动' }
 $tail = if ($launched.Identity) { '，' + ($launched.Identity -join '，') } else { '' }
-$route = if ($launched.LocalProxy) { "网络走本机代理 $($launched.LocalProxy)（失效即断网）" } else { '网络跟随系统代理 / TUN' }
+$route = if ($launched.RemoteProxy) { "网络走代理 $($launched.RemoteProxy)（失效即断网）" }
+         elseif ($launched.LocalProxy) { "网络走本机代理 $($launched.LocalProxy)（失效即断网）" } else { '网络跟随系统代理 / TUN' }
 Write-Host "$state 环境「$Name」：种子 $($launched.Seed)$tail，$route"

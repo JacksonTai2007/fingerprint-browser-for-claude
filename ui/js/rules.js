@@ -46,6 +46,11 @@
   const LANG_REGION = /^([A-Za-z]{2}|[0-9]{3})$/;
   const LANG_NO_PACK = '内核没有这个语言的语言包，Intl 会回落到本机区域';
   const LOCAL_PROXY = /^(http|socks5):\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
+  // 自己的代理（fp.ps1 Get-FpRemoteProxy）：主机是域名、IPv4 或 [IPv6]；账号密码单独存，地址里不能有
+  const REMOTE_PROXY = /^(http|https|socks5):\/\/([^\s/@]+):([1-9][0-9]{0,4})$/;
+  const HOST_NAME = /^[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(\.[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*$/;
+  const IPV4 = /^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$/;
+  const PROXY_SCHEMES = { http: 'http', https: 'https', socks5: 'socks5', socks5h: 'socks5', socks: 'socks5' };
   /** 启动器认识的内核目录（按自动选择的顺序） */
   const ENGINE_IDS = ['chromium-privacy-150', 'chromium-canvas-font-fixed-150', 'chromium-canvas-fixed-150', 'chromium'];
   /** 新建和修改时允许的品牌；'' 表示不指定 */
@@ -133,6 +138,79 @@
     return port <= 65535 ? { scheme: m[1], port } : null;
   }
 
+  /** 代理的主机：域名、IPv4 或 [IPv6] */
+  function proxyHostOk(h) {
+    if (!isStr(h)) return false;
+    if (h.startsWith('[')) {
+      if (!/^\[[0-9A-Fa-f:.]+\]$/.test(h)) return false;
+      try { return new URL(`http://${h}/`).hostname.startsWith('['); } catch { return false; }
+    }
+    return /^[0-9.]+$/.test(h) ? IPV4.test(h) : h.length <= 253 && HOST_NAME.test(h);
+  }
+  /** 自己的代理地址拆成 { scheme, host, port }；不合规则时为 null */
+  function parseRemoteProxy(v) {
+    const m = isStr(v) ? REMOTE_PROXY.exec(v) : null;
+    return m && Number(m[3]) <= 65535 && proxyHostOk(m[2]) ? { scheme: m[1], host: m[2], port: Number(m[3]) } : null;
+  }
+  /**
+   * 代理商给的一行代理拆成 { scheme, host, port, user, password }，认不出时为 null。没写类型时 scheme 为 ''；主机换成小写。认得的写法：
+   *   类型://账号:密码@主机:端口、类型://主机:端口:账号:密码、主机:端口:账号:密码、账号:密码@主机:端口、主机:端口@账号:密码、账号:密码:主机:端口、
+   *   主机:端口。分隔符也可以是空白、|、逗号或分号；行尾的 {备注} 和 [刷新链接] 忽略。密码里可以有冒号，账号里不能有。
+   *   只有一个 IP（IPv6 里也有冒号）时为 null；没有方括号的 IPv6 后面还跟着别的，分不清哪一段是端口，不猜。
+   */
+  function parseProxyText(text) {
+    let s = String(text ?? '').trim().replace(/\s*(\{[^{}]*\}|\[https?:[^\]]*\])$/i, '');
+    let scheme = '';
+    const m = /^([a-z][a-z0-9+.-]*):\/\/(.*)$/i.exec(s);
+    if (m) {
+      scheme = PROXY_SCHEMES[m[1].toLowerCase()] || '';
+      if (!scheme) return null;
+      s = m[2].replace(/\/$/, '');
+    }
+    const host = (h) => {
+      const x = String(h ?? '').trim().toLowerCase();
+      if (proxyHostOk(x)) return x;
+      return x.includes(':') && proxyHostOk(`[${x}]`) ? `[${x}]` : '';
+    };
+    const port = (p) => (/^[1-9][0-9]{0,4}$/.test(p) && Number(p) <= 65535 ? Number(p) : 0);
+    const made = (h, p, user = '', password = '') => (h && p ? { scheme, host: h, port: p, user: user.trim(), password } : null);
+    /** “主机:端口”（IPv6 要有方括号） */
+    const pair = (x) => { const i = x.lastIndexOf(':'); return i > 0 ? [host(x.slice(0, i)), port(x.slice(i + 1).trim())] : ['', 0]; };
+    /** 网址写法里的账号密码可能是 %XX 转义过的 */
+    const plain = (x) => { if (!m || !/%[0-9a-f]{2}/i.test(x)) return x; try { return decodeURIComponent(x); } catch { return x; } };
+    /** 登录部分“账号:密码”（密码里可以有冒号） */
+    const login = (h, p, who, read = (x) => x) => { const i = who.indexOf(':'); return made(h, p, read(i < 0 ? who : who.slice(0, i)), i < 0 ? '' : read(who.slice(i + 1))); };
+    // 开头就是“主机:端口:”（主机带点号，或是方括号里的 IPv6）：后面都是账号密码，里面可以有 @（邮箱）、分号（有的代理商用它写地区和会话）等符号
+    const lead = /^(\[[^\]\s]+\]|[^\s:@[\]]+\.[^\s:@[\]]+):([0-9]+):(\S+)$/.exec(s);
+    if (lead && host(lead[1]) && port(lead[2])) return login(host(lead[1]), port(lead[2]), lead[3]);
+    const at = s.lastIndexOf('@'), at1 = s.indexOf('@');
+    if (at > 0) {
+      const cuts = [[s.slice(at + 1), s.slice(0, at)], [s.slice(0, at1), s.slice(at1 + 1)]];
+      // 有两个 @（账号是邮箱）时，先看第一个前面是不是“主机:端口”
+      for (const [where, who] of at1 === at ? cuts : cuts.reverse()) { const [h, p] = pair(where); if (h && p) return login(h, p, who, plain); }
+    }
+    const split = (sep) => {
+      if (sep === ':' && /^(::|([0-9a-f]{1,4}:){1,7}:|([0-9a-f]{1,4}:){7}[0-9a-f]{1,4}(:|$))/i.test(s)) return null;
+      let part = s.split(sep);
+      if (sep === ':' && s.startsWith('[') && s.includes(']:')) part = [s.slice(0, s.indexOf(']') + 1), ...s.slice(s.indexOf(']') + 2).split(':')];
+      // “主机:端口 账号 密码”“主机:端口 账号:密码”这样混着写的
+      if (sep !== ':' && !port((part[1] || '').trim())) {
+        const [h, p] = pair(part[0].trim());
+        if (h && p) part = [h, String(p), ...(part.length === 2 && part[1].includes(':') ? [part[1].slice(0, part[1].indexOf(':')), part[1].slice(part[1].indexOf(':') + 1)] : part.slice(1))];
+      }
+      part = part.map((x, i) => (i < 2 || sep !== ':' ? x.trim() : x));
+      const n = part.length, join = isStr(sep) ? sep : ' ';
+      const first = made(host(part[0]), port(part[1] || ''), part[2], part.slice(3).join(join));
+      const last = n >= 4 ? made(host(part[n - 2]), port(part[n - 1]), part[0], part.slice(1, n - 2).join(join)) : null;
+      // 两头都像“主机:端口”时（账号正好像主机名、密码正好是数字），取主机里有点号的那个
+      return first && last && !/[.:]/.test(first.host) && /[.:]/.test(last.host) ? last : first || last;
+    };
+    // 没有空白时先按冒号拆：账号密码里可能有分号、逗号、竖线；拆不出来再换别的分隔符
+    const spaced = /\s/.test(s);
+    return (spaced ? null : split(':')) || (s.includes('|') ? split('|') : spaced || /[,;]/.test(s) ? split(/[\s,;]+/) : null);
+  }
+  const bytes = (v) => new TextEncoder().encode(v).length;
+
   /** 备注按启动器的写法归一：\r\n 换成 \n */
   const normalizeNote = (v) => (isStr(v) ? v.replace(/\r\n/g, '\n') : v);
 
@@ -195,6 +273,18 @@
     fullVersion: (v) => (v == null || v === 'engine' || v === 'seed' ? '' : '完整版本号只能是与内核一致（engine）或按种子（seed）'),
     /** 本机代理：http:// 或 socks5:// 加 127.0.0.1:端口（1 – 65535）；'' 或缺失 = 跟随系统 */
     localProxy: (v) => (v == null || v === '' || parseLocalProxy(v) ? '' : '只能是 http:// 或 socks5:// 加 127.0.0.1:端口（1 – 65535）'),
+    /** 自己的代理：http / https / socks5 加“主机:端口”；'' 或缺失 = 不用 */
+    remoteProxy: (v) => (v == null || v === '' || parseRemoteProxy(v) ? '' : '代理要写成 http://、https:// 或 socks5:// 加“主机:端口”（端口 1 – 65535），账号密码单独填'),
+    /** 代理账号：最多 255 个字节，不能有控制字符和冒号（HTTP 的登录格式是“账号:密码”） */
+    remoteProxyUser(v) {
+      if (v == null || v === '') return '';
+      if (!isStr(v)) return '代理账号必须是文字';
+      if (CONTROL.test(v)) return '代理账号不能包含控制字符';
+      if (v.includes(':')) return '代理账号不能包含冒号';
+      return bytes(v) > 255 ? '代理账号最多 255 个字节' : '';
+    },
+    remoteProxyPassword: (v) => (v == null || v === '' || (isStr(v) && !CONTROL.test(v) && v.isWellFormed?.() !== false && bytes(v) <= 255)
+      ? '' : '代理密码最多 255 个字节，不能包含控制字符'),
     /** JSON 布尔；缺失 = false */
     requireProxy: (v) => (v == null || typeof v === 'boolean' ? '' : '只能是 true 或 false'),
     /** '' 或缺失 = 自动；否则必须是已知的内核目录名（区分大小写） */
@@ -218,6 +308,6 @@
     },
 
     // 规则用到的常量和小工具（不是字段规则）
-    ENGINE_IDS, BRANDS, timezoneFix, hasLocale, parseLocalProxy, normalizeNote,
+    ENGINE_IDS, BRANDS, timezoneFix, hasLocale, parseLocalProxy, parseRemoteProxy, proxyHostOk, parseProxyText, normalizeNote,
   };
 })();

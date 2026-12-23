@@ -13,7 +13,7 @@ import time
 import urllib.request
 
 from PIL import Image
-from test_extension import CDP
+from cdp import CDP
 
 
 PROBE = r'''(async () => {

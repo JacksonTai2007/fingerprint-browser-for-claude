@@ -13,7 +13,7 @@
 #>
 
 if (-not ('FingerprintBrowser.UiServer' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-Type -ReferencedAssemblies System.Security -TypeDefinition @'
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -21,10 +21,64 @@ using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
 namespace FingerprintBrowser {
+    // 请求里的代理密码（JSON 里名为 remoteProxyPassword 的键）在交给 PowerShell 之前就换成 Windows 用当前用户加密（DPAPI）后的值，
+    // 也就是写进 fingerprint.json 的值：明文不进脚本的变量，开着 PowerShell 日志时也不会记下来。
+    static class UiSecrets {
+        const string Key = "remoteProxyPassword";
+        static readonly byte[] Entropy = Encoding.UTF8.GetBytes("FingerprintBrowser.RemoteProxy.v1");   // 与 fp.ps1 的 $FpSecretEntropy 相同
+        public static string Seal(string json) {
+            var sb = new StringBuilder();
+            int copied = 0;
+            for (int i = 0; i < json.Length; ) {
+                if (json[i] != '"') { i++; continue; }
+                int start = i, end = EndOfString(json, start);
+                if (end < 0) break;
+                int next = Skip(json, end + 1);
+                i = end + 1;
+                if (next >= json.Length || json[next] != ':' || Unescape(json, start, end) != Key) continue;
+                int from = Skip(json, next + 1), to = from < json.Length && json[from] == '"' ? EndOfString(json, from) : -1;
+                if (to < 0) { i = next + 1; continue; }
+                sb.Append(json, copied, from - copied).Append('"').Append(Protect(Unescape(json, from, to))).Append('"');
+                copied = i = to + 1;
+            }
+            return copied == 0 ? json : sb.Append(json, copied, json.Length - copied).ToString();
+        }
+        // 给 PowerShell 一侧看的结果：''（清除密码）、dpapi:…，或 invalid（太长、含控制字符）、failed（Windows 没能加密）
+        static string Protect(string plain) {
+            if (plain == null) return "invalid";
+            if (plain.Length == 0) return "";
+            foreach (char c in plain) if (char.IsControl(c)) return "invalid";
+            byte[] data;
+            try { data = new UTF8Encoding(false, true).GetBytes(plain); } catch (EncoderFallbackException) { return "invalid"; }
+            if (data.Length > 255) return "invalid";
+            try { return "dpapi:" + Convert.ToBase64String(ProtectedData.Protect(data, Entropy, DataProtectionScope.CurrentUser)); }
+            catch (CryptographicException) { return "failed"; }
+        }
+        static int Skip(string s, int i) { while (i < s.Length && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++; return i; }
+        static int EndOfString(string s, int start) {
+            for (int i = start + 1; i < s.Length; i++) { if (s[i] == '\\') i++; else if (s[i] == '"') return i; }
+            return -1;
+        }
+        // start、end 是首尾引号的位置；转义写错时返回 null
+        static string Unescape(string s, int start, int end) {
+            var sb = new StringBuilder();
+            for (int i = start + 1; i < end; i++) {
+                if (s[i] != '\\') { sb.Append(s[i]); continue; }
+                char c = s[++i];
+                int k = "\"\\/bfnrt".IndexOf(c), code;
+                if (k >= 0) sb.Append("\"\\/\b\f\n\r\t"[k]);
+                else if (c == 'u' && i + 4 < end && int.TryParse(s.Substring(i + 1, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out code)) { sb.Append((char)code); i += 4; }
+                else return null;
+            }
+            return sb.ToString();
+        }
+    }
+
     // 一个已读完的请求。只在 PowerShell 主线程里处理和回复，每个连接只回复一次，回复后关闭（Connection: close）。
     public sealed class UiRequest {
         internal readonly Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -34,8 +88,8 @@ namespace FingerprintBrowser {
         public string Path { get; internal set; }
         public byte[] Body { get; internal set; }
         public string Header(string name) { string v; return headers.TryGetValue(name, out v) ? v : null; }
-        // 严格的 UTF-8：坏字节抛异常，而不是悄悄换成替换字符
-        public string Text() { return Body == null || Body.Length == 0 ? "" : new UTF8Encoding(false, true).GetString(Body); }
+        // 严格的 UTF-8：坏字节抛异常，而不是悄悄换成替换字符。里面的代理密码已经加密（UiSecrets）
+        public string Text() { return Body == null || Body.Length == 0 ? "" : UiSecrets.Seal(new UTF8Encoding(false, true).GetString(Body)); }
         public void Respond(int status, string contentType, byte[] body, string[] extraHeaders) {
             if (Interlocked.Exchange(ref responded, 1) != 0) return;
             try {
@@ -302,7 +356,7 @@ $UiTypes = @{ '.html' = 'text/html; charset=utf-8'; '.css' = 'text/css; charset=
 $UiStatic = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
 $UiStatic['/'] = 'index.html'
 foreach ($f in 'index.html', 'img/logo.svg', 'img/icon.png', 'css/tokens.css', 'css/app.css', 'js/theme-boot.js', 'js/icons.js',
-               'js/rules.js', 'js/api.js', 'js/util.js', 'js/app.js', 'js/editor.js', 'js/pages.js', 'js/main.js') {
+               'js/rules.js', 'js/api.js', 'js/util.js', 'js/proxy.js', 'js/app.js', 'js/editor.js', 'js/pages.js', 'js/main.js') {
     if (-not (Test-Path -LiteralPath (Join-Path $UiDir $f) -PathType Leaf)) { throw "界面文件不完整，缺少 ui\$f；请重新运行安装程序。" }
     $UiStatic["/$f"] = $f
 }
@@ -315,10 +369,12 @@ $UiEngines = @(
     [pscustomobject]@{ Id = 'chromium'; Label = '原版内核（Canvas 伪装禁用）'; Natural = $false; Features = @() }
 )
 $UiFieldNames = @('seed', 'platform', 'brand', 'timezone', 'lang', 'canvas', 'hardwareConcurrency', 'textContrast', 'textGamma', 'deviceMemory',
-                  'gpu', 'fullVersion', 'localProxy', 'requireProxy', 'engine', 'group', 'note')
-$UiProfileKeys = $UiFieldNames + 'created'
+                  'gpu', 'fullVersion', 'localProxy', 'requireProxy', 'remoteProxy', 'remoteProxyUser', 'remoteProxyPassword', 'engine', 'group', 'note')
+# 代理密码（加密后的值也一样）从不返回给界面，只说有没有存（hasRemoteProxyPassword）
+$UiProfileKeys = @($UiFieldNames | Where-Object { $_ -cne 'remoteProxyPassword' }) + 'created'
 # 这些字段传 '' 等同于 null（新建时不写，修改时删除）
-$UiOptional = @('canvas', 'hardwareConcurrency', 'textContrast', 'textGamma', 'deviceMemory', 'localProxy', 'engine', 'group', 'note')
+$UiOptional = @('canvas', 'hardwareConcurrency', 'textContrast', 'textGamma', 'deviceMemory', 'localProxy', 'remoteProxy', 'remoteProxyUser',
+                'remoteProxyPassword', 'engine', 'group', 'note')
 # 启动器不读分组和备注：补丁里只有这两个键时，正在运行的环境也可以改
 $UiMetaKeys = @('group', 'note')
 $UiRequired = @{ seed = '种子不能为空'; timezone = '时区不能为空'; lang = '语言不能为空' }
@@ -328,9 +384,9 @@ $UiColumns = @('platform', 'region', 'hw', 'render', 'group', 'note', 'network',
 # 批量新建的模板只能给这些字段：种子、CPU、文字参数每个环境单独生成
 $UiTemplateKeys = @('platform', 'brand', 'timezone', 'lang', 'canvas', 'gpu', 'fullVersion', 'deviceMemory', 'group', 'note',
                     'engine', 'localProxy', 'requireProxy')
-# 导出 / 导入的配置只含这些键（区分大小写）：不含旧 proxy、未知键和浏览器数据
+# 导出 / 导入的配置只含这些键（区分大小写）：不含代理的账号密码、旧 proxy、未知键和浏览器数据
 $UiExportKeys = @('seed', 'platform', 'brand', 'timezone', 'lang', 'canvas', 'hardwareConcurrency', 'textContrast', 'textGamma',
-                  'deviceMemory', 'gpu', 'fullVersion', 'engine', 'localProxy', 'requireProxy', 'group', 'note', 'created')
+                  'deviceMemory', 'gpu', 'fullVersion', 'engine', 'localProxy', 'requireProxy', 'remoteProxy', 'group', 'note', 'created')
 $UiExportFormat = 'fingerprint-browser.profiles'
 # 导入文件最多 60 KB、100 个环境（界面按同样的限制挑文件）
 $UiImportMaxChars = 61440
@@ -393,6 +449,13 @@ function Test-UiField([string]$Key, $Value) {
         'fullVersion' { if ($Value -is [string] -and $Value -cmatch '^(engine|seed)\z') { return & $ok $Value }; return & $bad '完整版本号只能是 engine（与内核一致）或 seed（按种子）' }
         # 只指向本机端口（fp.ps1 Get-FpLocalProxyPort）：凭据和远程主机留在代理客户端里，不会出现在命令行上
         'localProxy' { if (Get-FpLocalProxyPort $Value) { return & $ok $Value }; return & $bad '本机代理只能是 http:// 或 socks5:// 加 127.0.0.1:端口（1 – 65535）' }
+        # 自己的代理：地址、账号、密码分开存。密码到这里已经是加密后的值（C# 的 UiSecrets）
+        'remoteProxy' { if (Get-FpRemoteProxy $Value) { return & $ok $Value }; return & $bad '代理要写成 http://、https:// 或 socks5:// 加“主机:端口”（端口 1 – 65535），账号密码单独填' }
+        'remoteProxyUser' { $m = Test-FpProxyUser $Value; if ($m) { return & $bad $m }; return & $ok $Value }
+        'remoteProxyPassword' {
+            if (Test-FpProxySecret $Value) { return & $ok $Value }
+            return & $bad $(if ($Value -is [string] -and $Value -ceq 'failed') { 'Windows 没能加密代理密码，没有保存' } else { '代理密码最多 255 个字节，不能包含控制字符' })
+        }
         'requireProxy' { if ($Value -is [bool]) { return & $ok $Value }; return & $bad '只能是 true 或 false' }
         'engine' { if ($Value -is [string] -and $FpEngineIds -ccontains $Value) { return & $ok $Value }; return & $bad "内核只能是自动或 $($FpEngineIds -join '、') 之一" }
         'group' {
@@ -424,12 +487,18 @@ function Test-UiLang($Value, $Engine) {
 
 function Test-UiCombination($Merged, [string[]]$Changed, $Errors) {
     # 跨字段规则，按合并后的配置（$Merged：字段名 → 值，不分大小写）查，只查这次改到的组合；问题写进 $Errors。
-    # 与 fp.ps1 启动前的检查相同：gpu 为 real 时平台不能是 macOS / Linux；lang 要在环境实际用的内核里有语言包，
-    # 换内核时已有的语言也要重新核对。
+    # 与 fp.ps1 启动前的检查相同：gpu 为 real 时平台不能是 macOS / Linux；自己的代理和本机代理端口只能用一个，代理的账号密码
+    # 不能没有地址、密码不能没有账号；lang 要在环境实际用的内核里有语言包，换内核时已有的语言也要重新核对。
     if (($Changed -ccontains 'gpu' -or $Changed -ccontains 'platform') -and -not $Errors.Contains('gpu') -and -not $Errors.Contains('platform')) {
         if ($Merged['gpu'] -ceq 'real' -and "$($Merged['platform'])".ToLowerInvariant() -in 'macos', 'linux') {
             $Errors['gpu'] = 'macOS / Linux 平台的 WebGL 显卡只能按种子档案：真实显卡配 macOS / Linux 的 UA 更容易被识破'
         }
+    }
+    $net = @('remoteProxy', 'remoteProxyUser', 'remoteProxyPassword', 'localProxy')
+    if (@($Changed | Where-Object { $net -ccontains $_ }).Count -and @($net | Where-Object { $Errors.Contains($_) }).Count -eq 0) {
+        if ($Merged['remoteProxy'] -and $Merged['localProxy']) { $Errors['remoteProxy'] = '自己的代理和本机代理端口只能用一个' }
+        elseif (-not $Merged['remoteProxy'] -and ($Merged['remoteProxyUser'] -or $Merged['remoteProxyPassword'])) { $Errors['remoteProxy'] = '请填写代理地址' }
+        elseif ($Merged['remoteProxyPassword'] -and -not $Merged['remoteProxyUser']) { $Errors['remoteProxyUser'] = '填了代理密码也要填账号' }
     }
     $lang = $Merged['lang']
     if ($Changed -ccontains 'lang') {
@@ -597,10 +666,40 @@ function ConvertTo-UiFinite($Value) {
     return $Value
 }
 
+function Get-UiDigest([string]$Text) {
+    # 文字的 SHA-256（大写十六进制）
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))).Replace('-', '') } finally { $sha.Dispose() }
+}
+
+function Get-UiExitKey($Cfg) {
+    # 这个环境现在用的代理：exit.json 里记的是哪个代理的出口，换了代理就不算数（文件里只存它的摘要，不存账号）。没有代理、配置不对时为 ''
+    if ($Cfg -isnot [System.Management.Automation.PSCustomObject]) { return '' }
+    try { $proxy = Get-FpProxyLogin $Cfg } catch { return '' }
+    if ($proxy) { return $proxy.Key }
+    if (Get-FpLocalProxyPort $Cfg.localProxy) { return [string]$Cfg.localProxy }
+    return ''
+}
+
+function Read-UiExit([string]$Dir, $Cfg) {
+    # profiles\<名称>\exit.json：上次「检测代理」看到的出口 { ip, country, region, city, org, timezone, checkedAt }；没有、读不了、
+    # 或那以后换了代理时返回 $null
+    $key = Get-UiExitKey $Cfg
+    $file = Join-Path $Dir 'exit.json'
+    if (-not $key -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
+    try { $saved = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
+    if ($saved -isnot [System.Management.Automation.PSCustomObject] -or $saved.proxy -isnot [string] -or $saved.proxy -cne (Get-UiDigest $key) -or
+        -not ($saved.checkedAt -is [int] -or $saved.checkedAt -is [long]) -or $saved.ip -isnot [string]) { return $null }
+    $exit = [ordered]@{}
+    foreach ($k in 'ip', 'country', 'region', 'city', 'org', 'timezone') { $exit[$k] = [string]$saved.$k }
+    $exit['checkedAt'] = [long]$saved.checkedAt
+    return $exit
+}
+
 function ConvertTo-UiProfile([IO.DirectoryInfo]$Dir, $CommandLines) {
     # fingerprint.json 里启动器认识的字段（$UiProfileKeys）原样返回（非有限的数为 null），另加 name、running、lastLaunched、
-    # lastEngine、derived；读不了时带 configError（不含文件内容）。其他键（旧版的 proxy 常带账号密码、未知键）不返回：
-    # 界面用不到，它们原样留在文件里。
+    # lastEngine、derived、hasRemoteProxyPassword、exit（上次「检测代理」看到的出口）；读不了时带 configError（不含文件内容）。
+    # 其他键（旧版的 proxy 常带账号密码、未知键）不返回：界面用不到，它们原样留在文件里。
     $o = [ordered]@{}
     $cfg = $null
     $problem = $null
@@ -614,6 +713,13 @@ function ConvertTo-UiProfile([IO.DirectoryInfo]$Dir, $CommandLines) {
         }
     }
     if ($o.Contains('seed')) { $o['seed'] = ConvertTo-UiSeed $o['seed'] }
+    # 手改时写坏的代理地址（启动器会拒绝）里可能有账号密码：除非只是“主机:端口”的样子，否则不原样返回
+    $address = $o['remoteProxy']
+    if ($null -ne $address -and $address -cne '' -and -not (Get-FpRemoteProxy $address) -and "$address" -notmatch '^(\w+://)?[^\s:@/]*(:[0-9]*)?/?\z') {
+        $o['remoteProxy'] = $(if ("$address" -match '^\w+://') { $Matches[0] } else { '' }) + '***'
+    }
+    $o['hasRemoteProxyPassword'] = $null -ne $cfg -and [bool]$cfg.remoteProxyPassword
+    $o['exit'] = Read-UiExit $Dir.FullName $cfg
     $o['name'] = $Dir.Name
     $o['running'] = Test-UiRunning $Dir.FullName $CommandLines
     # 上次成功打开的时间和内核（state.json，fp.ps1 每次启动后写入）；没有记录或读不了时为 null
@@ -696,7 +802,7 @@ function New-UiConfig($Values, [string]$Dir, [hashtable]$Used = $null) {
     if ($v['canvas'] -eq 'noise') { $cfg['canvas'] = 'noise' }
     if ($v.Contains('gpu')) { $cfg['gpu'] = $v['gpu'] } elseif ($platform -ceq '' -or $platform -ceq 'windows') { $cfg['gpu'] = 'real' }
     $cfg['fullVersion'] = $(if ($v.Contains('fullVersion')) { $v['fullVersion'] } else { 'engine' })
-    foreach ($k in 'engine', 'localProxy') { if ($v.Contains($k)) { $cfg[$k] = $v[$k] } }
+    foreach ($k in 'engine', 'localProxy', 'remoteProxy', 'remoteProxyUser', 'remoteProxyPassword') { if ($v.Contains($k)) { $cfg[$k] = $v[$k] } }
     if ($v['requireProxy'] -eq $true) { $cfg['requireProxy'] = $true }
     foreach ($k in 'group', 'note') { if ($v.Contains($k)) { $cfg[$k] = $v[$k] } }
     $cfg['created'] = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
@@ -772,6 +878,10 @@ function Update-UiProfile($Name, $Patch, $CommandLines) {
         elseif ($null -eq $r.Value) { [void]$drop.Add($k) }
         else { $set[$k] = $r.Value }
     }
+    # 去掉代理时账号密码跟着去掉，去掉账号时密码跟着去掉：不留没人用的凭据
+    foreach ($pair in @(@('remoteProxy', 'remoteProxyUser'), @('remoteProxyUser', 'remoteProxyPassword'))) {
+        if ($drop -ccontains $pair[0] -and -not $set.Contains($pair[1]) -and $drop -cnotcontains $pair[1]) { [void]$drop.Add($pair[1]) }
+    }
     # 跨字段规则按改完后的配置查（键名不分大小写，与启动器读配置相同）
     $merged = @{}
     foreach ($p in $cfg.PSObject.Properties) { $merged[$p.Name] = $p.Value }
@@ -796,6 +906,7 @@ function Get-UiCheckUrl($Expected) {
 function Start-UiProfile($Name, $Options) {
     # 只打开已有环境（命令行遇到不存在的名称会新建，这里不会）；检查、参数和提醒都走 fp.ps1 的同一个函数。
     # 选项只有 url（http / https 网址，字符串或数组）或 check: true（打开离线体检页），二者互斥；值为 null 等同于没给。
+    # 有自己的代理时先启动转发程序，等它登录代理（最长几十秒）再打开浏览器：这期间不挡其他请求（New-UiDeferred）。
     $dir = Get-UiProfileDir $Name
     $urls = New-Object System.Collections.ArrayList
     $hasUrl = $false
@@ -832,10 +943,110 @@ function Start-UiProfile($Name, $Options) {
         $plan = Get-FpLaunchPlan -Name $dir.Name -Net $net
         [void]$urls.Add((Get-UiCheckUrl $plan.Expected))
     }
+    $cfg = $null
+    try { $cfg = Read-Config $dir.FullName } catch {}   # 读不了时由启动器报错
+    if ($cfg.remoteProxy) {
+        # 配置不对、正在运行时不必去连代理：先查一遍（只读）
+        $plan = Get-FpLaunchPlan -Name $dir.Name -Url ([string[]]$urls.ToArray()) -Net $net
+        if (Test-UiRunning $dir.FullName @(Get-UiChromeCommandLines)) { throw (New-FpError 'RUNNING' "请先关闭环境「$($dir.Name)」的浏览器窗口，再重新启动以应用隐私设置。") }
+        return New-UiDeferred 'launch' (Start-FpProfileRelay $plan $net) @{ Name = $dir.Name; Urls = [string[]]$urls.ToArray(); Net = $net }
+    }
+    return Open-UiProfile $dir.Name ([string[]]$urls.ToArray()) $net $null
+}
+
+function Open-UiProfile([string]$Name, [string[]]$Urls, $Net, $Relay) {
     $warnings = $null
-    $null = Start-FingerprintProfile -Name $dir.Name -Url ([string[]]$urls.ToArray()) -Net $net `
-        -WarningVariable warnings -WarningAction SilentlyContinue
-    return [ordered]@{ name = $dir.Name; warnings = [string[]]@($warnings | ForEach-Object { $_.Message }) }
+    $null = Start-FingerprintProfile -Name $Name -Url $Urls -Net $Net -Relay $Relay -WarningVariable warnings -WarningAction SilentlyContinue
+    return [ordered]@{ name = $Name; warnings = [string[]]@($warnings | ForEach-Object { $_.Message }) }
+}
+
+# ---------- 检测代理 ----------
+$UiNetSeen = $null
+function Start-UiProxyCheck($Target) {
+    # checkProxy：经代理看一次出口（IP、国家、城市、时区）。$Target 可以给 name（用这个环境保存的代理），也可以给还没保存的
+    # remoteProxy、remoteProxyUser、remoteProxyPassword 或 localProxy；给了 name 又没给密码时用保存的密码。
+    # 查询只经代理出去：网站看到的是代理的出口，不是本机。
+    if ($Target -isnot [System.Management.Automation.PSCustomObject]) { throw (New-UiValidation ([ordered]@{ remoteProxy = '参数无效' })) }
+    $given = @{}
+    $errors = [ordered]@{}
+    foreach ($p in $Target.PSObject.Properties) {
+        if ($p.Name -cnotin 'name', 'remoteProxy', 'remoteProxyUser', 'remoteProxyPassword', 'localProxy') { $errors[$p.Name] = '不支持的字段'; continue }
+        if ($p.Name -cne 'name' -and $null -ne $p.Value -and -not ($p.Value -is [string] -and $p.Value -eq '')) {
+            $r = Test-UiField $p.Name $p.Value
+            if ($r.Error) { $errors[$p.Name] = $r.Error }
+        }
+        $given[$p.Name] = $p.Value
+    }
+    if ($errors.Count) { throw (New-UiValidation $errors) }
+    $dir = $null
+    $saved = $null
+    if ($null -ne $given['name']) {
+        $dir = Get-UiProfileDir $given['name']
+        try { $saved = Read-Config $dir.FullName } catch { throw (New-FpError 'INVALID_CONFIG' "环境「$($dir.Name)」的配置无法读取：$(Get-UiConfigReadError $_.Exception)") }
+    }
+    $config = [ordered]@{ remoteProxy = $given['remoteProxy']; remoteProxyUser = $given['remoteProxyUser']; remoteProxyPassword = $given['remoteProxyPassword']; localProxy = $given['localProxy'] }
+    if (-not $given['remoteProxy'] -and -not $given['localProxy']) {
+        if ($null -eq $saved) { throw (New-UiValidation ([ordered]@{ remoteProxy = '请填写代理地址' })) }
+        foreach ($k in @($config.Keys)) { $config[$k] = $saved.$k }
+    } elseif ($null -ne $saved -and $given['remoteProxyUser'] -and -not $given.ContainsKey('remoteProxyPassword')) { $config['remoteProxyPassword'] = $saved.remoteProxyPassword }
+    $config = [pscustomobject]$config
+    $proxy = Get-FpProxyLogin $config
+    $via = ''
+    if ($proxy) {
+        # 只要系统代理的地址：半分钟内的摘要接着用，一次检测很多个环境时不用每次都查路由表
+        if (-not $UiNetSeen -or $UiNetSeen.Clock.ElapsedMilliseconds -gt 30000) { $script:UiNetSeen = @{ Net = Get-NetworkProxySummary; Clock = [Diagnostics.Stopwatch]::StartNew() } }
+        $via = Get-FpFrontProxy $UiNetSeen.Net $proxy
+    }
+    elseif (Get-FpLocalProxyPort $config.localProxy) { $proxy = Get-FpRemoteProxy $config.localProxy }
+    else { throw (New-FpError 'INVALID_CONFIG' "环境「$($dir.Name)」没有设代理") }
+    $relay = Start-FpRelay $proxy $via '' $FpExitUrls
+    $relay | Add-Member -NotePropertyMembers @{ Reply = $null } -Force
+    # 检测的正是这个环境保存着的代理时，把结果记下来（exit.json）
+    $key = Get-UiExitKey $config
+    return New-UiDeferred 'check' $relay @{ Proxy = $proxy; Via = $via; Key = $key; Dir = $(if ($dir -and $key -and $key -ceq (Get-UiExitKey $saved)) { $dir.FullName } else { '' }) }
+}
+
+function ConvertTo-UiExitText($Value, [int]$Max = 100) {
+    # 查询网站给的文字：只要字符串，去掉控制字符，限制长度
+    if ($Value -isnot [string]) { return '' }
+    $text = ($Value -replace '\p{Cc}', ' ').Trim()
+    if ($text.Length -gt $Max) { $text = $text.Substring(0, $Max) }
+    return $text
+}
+
+function Complete-UiProxyCheck($Relay, $Data) {
+    # 把转发程序取回的两个网页换成出口信息。ipinfo.io 给位置和时区；Cloudflare 那一份是另一条连接看到的 IP：两边不同说明代理每次连接都换出口
+    $reply = $Relay.Reply
+    if (-not $reply['ok']) { throw (New-FpError 'PROXY_DOWN' (Get-FpRelayMessage $reply $Data.Proxy)) }
+    $info = $null
+    if ($reply['body0']) { try { $info = ConvertFrom-Json -InputObject $reply['body0'] } catch {} }
+    $trace = @{}
+    foreach ($line in "$($reply['body1'])".Split("`n")) { $k = $line.IndexOf('='); if ($k -gt 0) { $trace[$line.Substring(0, $k)] = $line.Substring($k + 1).Trim() } }
+    $address = { param($text) $ip = $null; if ($text -is [string] -and [Net.IPAddress]::TryParse($text, [ref]$ip)) { $ip } }
+    $first = & $address $info.ip
+    $second = & $address $trace['ip']
+    if (-not $first -and -not $second) { throw (New-FpError 'PROXY_DOWN' '代理能用，但查询出口 IP 的网站没有给出结果，请稍后再试') }
+    $country = @($(if ($first) { $info.country }), $trace['loc'] | Where-Object { $_ -is [string] -and $_ -cmatch '^[A-Z]{2}\z' }) | Select-Object -First 1
+    $zone = if ($first -and $info.timezone -is [string] -and $info.timezone -cmatch '^[A-Za-z0-9_+/-]{1,64}\z') { $info.timezone } else { '' }
+    $exit = [ordered]@{
+        ip = $(if ($first) { $first } else { $second }).ToString(); country = "$country"
+        region = ConvertTo-UiExitText $info.region; city = ConvertTo-UiExitText $info.city; org = ConvertTo-UiExitText $info.org; timezone = $zone
+        checkedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    }
+    $before = $null
+    if ($Data.Dir -and (Test-Path -LiteralPath (Join-Path $Data.Dir 'fingerprint.json') -PathType Leaf)) {
+        try {
+            $before = Read-UiExit $Data.Dir (Read-Config $Data.Dir)
+            $saved = [ordered]@{ proxy = Get-UiDigest $Data.Key }
+            foreach ($k in $exit.Keys) { $saved[$k] = $exit[$k] }
+            [IO.File]::WriteAllText((Join-Path $Data.Dir 'exit.json'), (ConvertTo-Json -InputObject $saved -Compress), (New-Object Text.UTF8Encoding $false))
+        } catch {}
+    }
+    $exit['ms'] = [int]"0$($reply['ms'])"
+    $exit['via'] = $(if ($reply['via']) { $Data.Via } else { '' })
+    $exit['rotating'] = $(if ($first -and $second -and $first.AddressFamily -eq $second.AddressFamily) { $first.ToString() -cne $second.ToString() } else { $null })
+    $exit['previous'] = $before
+    return $exit
 }
 
 function Get-UiIdentity($Seed, $ExcludeName) {
@@ -1768,6 +1979,7 @@ $UiMethods = @{
     updateProfile      = { param($name, $patch) Update-UiProfile $name $patch }
     launchProfile      = { param($name, $opts) Start-UiProfile $name $opts }
     checkLocalProxy    = { param($url) Test-UiLocalProxy $url }
+    checkProxy         = { param($target) Start-UiProxyCheck $target }
     pinProfiles        = { param($names, $engineId) Set-UiProfilesEngine $names $engineId }
     renameProfile      = { param($name, $newName) Rename-UiProfile $name $newName }
     recycleProfiles    = { param($names) Move-UiProfilesToRecycleBin $names }
@@ -1803,6 +2015,37 @@ function Send-UiError($Request, [int]$Status, [string]$Code, [string]$Message, $
     Send-UiJson $Request $Status ([ordered]@{ error = $err })
 }
 
+function Send-UiException($Request, $Exception) {
+    # 接口函数抛出的异常：带类别（FpCode）的按类别回报，其余为 INTERNAL
+    $code = [string]$Exception.Data['FpCode']
+    if (-not $code) { $code = 'INTERNAL' }
+    $status = $UiStatus[$code]
+    if (-not $status) { $status = 500 }
+    Send-UiError $Request $status $code $Exception.Message $Exception.Data['FpFields']
+}
+
+# 要等转发程序登录代理的请求（打开环境、检测代理）：接口函数返回 New-UiDeferred 的结果时先不回复，主循环里等它有了结果再接着做、再回复。
+# 服务只有一个处理线程，这样等的时候界面的其他请求照常
+$UiPending = New-Object System.Collections.ArrayList
+function New-UiDeferred([string]$Kind, $Relay, $Data) { return [pscustomobject]@{ UiDeferred = $Kind; Relay = $Relay; Data = $Data; Request = $null } }
+
+function Complete-UiPending {
+    foreach ($d in @($UiPending)) {
+        $reply = Receive-FpRelay $d.Relay
+        if ($null -eq $reply) { continue }
+        $UiPending.Remove($d)
+        $d.Relay.Reply = $reply
+        try {
+            if ($d.UiDeferred -ceq 'launch') { $result = Open-UiProfile $d.Data.Name $d.Data.Urls $d.Data.Net $d.Relay }
+            else { $result = Complete-UiProxyCheck $d.Relay $d.Data }
+            Send-UiJson $d.Request 200 $result
+        } catch {
+            Stop-FpRelay $d.Relay
+            Send-UiException $d.Request $_.Exception
+        }
+    }
+}
+
 function Test-UiToken($Value) {
     # 定长比较，不因第一个不同的字符提前返回
     if ($Value -isnot [string] -or $Value.Length -ne $UiToken.Length) { return $false }
@@ -1829,15 +2072,11 @@ function Invoke-UiApi($Request) {
     if ($null -ne $body.args) { $argList = [object[]]$body.args }
     try {
         $result = & $UiMethods[$method] @argList
-        Send-UiJson $Request 200 $result
-    } catch {
-        $ex = $_.Exception
-        $code = [string]$ex.Data['FpCode']
-        if (-not $code) { $code = 'INTERNAL' }
-        $status = $UiStatus[$code]
-        if (-not $status) { $status = 500 }
-        Send-UiError $Request $status $code $ex.Message $ex.Data['FpFields']
-    }
+        if ($result -is [System.Management.Automation.PSCustomObject] -and $result.PSObject.Properties['UiDeferred']) {
+            $result.Request = $Request
+            [void]$UiPending.Add($result)
+        } else { Send-UiJson $Request 200 $result }
+    } catch { Send-UiException $Request $_.Exception }
 }
 
 function Send-UiStatic($Request) {
@@ -1886,9 +2125,7 @@ function New-UiToken {
 function Enter-UiSingleton {
     # 每个安装目录同时只有一个界面：拿到互斥体就返回它（进程退出时释放）。拿不到说明界面已经开着：把它的窗口提到前面，
     # 返回 $null。上一个界面正在退出（窗口关了、服务最多两秒后结束；正在安装内核时要等装完）时等它放手。名字用目录的哈希：互斥体名字不能含反斜杠，长度也有限。
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { $digest = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Root.TrimEnd('\').ToLowerInvariant())) } finally { $sha.Dispose() }
-    $mutex = New-Object System.Threading.Mutex $false, ('Local\FingerprintBrowser.Ui.' + [BitConverter]::ToString($digest).Replace('-', ''))
+    $mutex = New-Object System.Threading.Mutex $false, ('Local\FingerprintBrowser.Ui.' + (Get-UiDigest $Root.TrimEnd('\').ToLowerInvariant()))
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         $mine = $false
@@ -1967,16 +2204,18 @@ try {
     if ($NoBrowser) {
         Write-Host "界面地址（含一次性令牌，只在本机、本次运行有效；Ctrl+C 结束）：$UiUrl"
         while ($true) {
-            $req = $UiServer.Next(1000)
+            $req = $UiServer.Next($(if ($UiPending.Count) { 50 } else { 1000 }))
             if ($req) { Invoke-UiRequest $req }
+            Complete-UiPending
         }
     }
     Start-UiWindow
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $named = $false
     while ($true) {
-        $req = $UiServer.Next(500)
+        $req = $UiServer.Next($(if ($UiPending.Count) { 50 } else { 500 }))
         if ($req) { Invoke-UiRequest $req }
+        Complete-UiPending
         # 窗口一出现就换上自己的任务栏身份，之后每两秒核对一次
         if (-not $named) { $named = Set-UiWindowIdentity }
         if ($clock.ElapsedMilliseconds -ge 2000) {
@@ -1988,6 +2227,7 @@ try {
     # 点了安装内核就关窗口：等它装完再退出，不留半成品
     while ($UiBuild -and $UiBuild.State -eq 'running') { Start-Sleep -Milliseconds 200 }
 } finally {
+    foreach ($d in $UiPending) { Stop-FpRelay $d.Relay }
     $UiServer.Dispose()
     if ($UiMutex) { try { $UiMutex.ReleaseMutex() } catch {}; $UiMutex.Dispose() }
 }

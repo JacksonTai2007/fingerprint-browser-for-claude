@@ -3,7 +3,8 @@
  * （收起时在右侧显示当前值），最下面是启动参数预览，底部是操作栏。
  * 规则与 fp.ps1 / fp-ui.ps1 一致：
  * - 编辑只提交改动过的键（值为 null 表示删除），其余键（包括旧的 proxy 等未知键）由启动器原样保留；打开表单本身不算改动；
- * - 配置里手改出的无效值（gpu、fullVersion、engine、localProxy、requireProxy）不悄悄换成别的值：对应字段报错并显示原值，
+ * - 自己的代理的密码只写不读：接口只说有没有存（hasRemoteProxyPassword），密码框留空就是不改；
+ * - 配置里手改出的无效值（gpu、fullVersion、engine、localProxy、remoteProxy、remoteProxyUser、requireProxy）不悄悄换成别的值：对应字段报错并显示原值，
  *   用户明确选择之前不能保存，也不写进补丁；requireProxy 不是 false 的非布尔值按“没检测到代理就不打开”预选（偏安全），
  *   写坏的本机代理不从原值里取端口（不会悄悄换成 127.0.0.1 上的另一个出口）；
  * - 配置里没有的 CPU 线程、文字渲染参数由启动器每次按种子派生，界面只显示、不写回；
@@ -30,14 +31,16 @@
     { value: '', label: '本机' },
   ];
   const CUSTOM_LANG = '__custom__';
-  const NET_MODES = ['system', 'require', 'local'];
+  const NET_MODES = ['system', 'require', 'remote', 'local'];
+  /** 自己的代理还没填时的表单值。remotePassword 是这次输入的密码；remoteClear = 去掉已保存的密码 */
+  const NO_REMOTE = { remoteScheme: 'http', remoteHost: '', remotePort: '', remoteUser: '', remotePassword: '', remoteClear: false };
   /** 接口返回的字段错误 → 表单里显示它的位置 */
   const SLOT = { textContrast: 'text', textGamma: 'text', textMode: 'text', cpuMode: 'hardwareConcurrency', memMode: 'deviceMemory',
     newName: 'name', requireProxy: 'localProxy', proxyPort: 'localProxy' };
   /** 错误位置 → 所在的可折叠卡片（出错时自动展开） */
   const CARD_OF = {
     platform: 'fp-system', brand: 'fp-system', fullVersion: 'fp-system', engine: 'fp-system',
-    timezone: 'fp-region', lang: 'fp-region', localProxy: 'fp-net',
+    timezone: 'fp-region', lang: 'fp-region', localProxy: 'fp-net', remoteProxy: 'fp-net', remoteProxyUser: 'fp-net', remoteProxyPassword: 'fp-net',
     gpu: 'fp-display', canvas: 'fp-display', text: 'fp-display', hardwareConcurrency: 'fp-hardware', deviceMemory: 'fp-hardware',
   };
   /** 基本信息里的字段（不在可折叠卡片里） */
@@ -58,7 +61,7 @@
   let draft = null;
   let touched = { cpu: false, text: false, name: false }; // 用户亲手改过的分组，换种子时不再覆盖
   let userSlots = new Set(); // 用户亲手动过的字段位置（mark 记下）：无效原值和网络设置只有动过才写进补丁
-  let invalid = {};          // 编辑：配置里无效的原值 { gpu?, fullVersion?, engine?, localProxy?, requireProxy? }（原样）
+  let invalid = {};          // 编辑：配置里无效的原值 { gpu?, fullVersion?, engine?, localProxy?, remoteProxy?, remoteProxyUser?, requireProxy? }（原样）
   let changed = false;       // 新建：用户改过表单
   let errors = {};
   let serverErrors = {};     // 接口返回的字段错误；用户改动该项之前一直显示
@@ -67,6 +70,10 @@
   let seedLoading = false;   // 新建：正在向启动器要随机种子
   let choicesError = '';     // 读不到时区 / 语言名单时的原因
   let proxyCheck = null;     // 「检测端口」：{ url, busy, result, error }
+  let exitCheck = null;      // 「检测代理」：{ key, turn, busy, result, error, stop }，key 见 exitKey，turn 是当时的 secretTurn
+  let secretTurn = 0;        // 代理密码改过几次：检测结果只对应当时的密码
+  let drawing = false;       // 正在重画：被换掉的输入框这时触发的 change、focusout 不是用户的操作
+  let footShown = '';        // 底栏现在的内容：没变就不重画，免得吞掉正在进行的点击
   let open = new Set();
   let autoFocus = false;
   let lastScroll = 0;
@@ -102,11 +109,32 @@
   /** 实际生效的 WebGL 显卡：macOS / Linux 只能按种子 */
   const gpuValue = () => (cross() ? 'seed' : draft.gpu);
   const proxyUrl = () => `${draft.proxyScheme}://127.0.0.1:${draft.proxyPort}`;
+  /** 主机按启动器的写法归一：小写，IPv6 加上方括号 */
+  const remoteHost = () => {
+    const h = draft.remoteHost.trim().toLowerCase();
+    return h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+  };
+  const remoteUrl = () => `${draft.remoteScheme}://${remoteHost()}:${draft.remotePort}`;
+  const hostError = () => (!draft.remoteHost.trim() ? '请填写主机' : FP.rules.proxyHostOk(remoteHost()) ? '' : '主机只能是域名或 IP，例如 gate.example.com');
+  /** 主机框里是手打的“主机:端口”或整行代理时拆出来的结果；只是主机名、或认不出来时为 null */
+  const typedProxy = () => (draft.netMode === 'remote' && !FP.rules.proxyHostOk(remoteHost()) ? FP.rules.parseProxyText(draft.remoteHost) : null);
+  /** 配置里存着代理密码，这次也没有清除 */
+  const hasSecret = () => !!orig?.hasRemoteProxyPassword && !draft.remoteClear;
+  /** 密码框留空时继续用存着的密码 */
+  const keepsPassword = () => hasSecret() && !!draft.remoteUser;
+  const canClearPassword = () => hasSecret() && !draft.remotePassword && !readOnly();
+  const passwordHint = () => (keepsPassword() ? '密码已保存，留空就不改' : '密码');
+  /** 一个环境存着的代理，写法与 exitKey 相同（fp-ui.ps1 Get-UiExitKey）；没有时为 '' */
+  const savedKey = (p) => FP.remoteOf(p)?.key || (FP.rules.parseLocalProxy(p?.localProxy) ? p.localProxy : '');
+  /** 现在填的是哪个代理：检测结果对应当时填的，改了就不再显示。跟随系统、还没填好时为 '' */
+  const exitKey = () => (draft.netMode === 'remote' ? (hostError() || portError(draft.remotePort) ? '' : `${remoteUrl()}|${draft.remoteUser}`)
+    : draft.netMode === 'local' && !portError(draft.proxyPort) ? proxyUrl() : '');
   const portError = (v) => (v === '' ? '请填写端口' : /^[1-9][0-9]{0,4}$/.test(v) && Number(v) <= 65535 ? '' : '端口取 1 – 65535 的整数');
   const engineInfo = (id) => (Array.isArray(engineList()?.engines) ? engineList().engines : []).find((e) => e && e.id === id) || null;
 
   // ---------- 打开 ----------
   function start(c) {
+    leave();
     session++;
     ctx = { ...c };
     clearTimeout(suggestTimer);
@@ -159,9 +187,17 @@
   /**
    * 配置里的网络设置 → 表单值。本机代理写坏了（不论什么类型）仍按本机代理显示，只取协议、不取端口：原值可能带账号密码或
    * 指向别的主机，换成 127.0.0.1 上的同一个端口等于悄悄换了出口，要用户自己填。requireProxy 只有 false 或缺失才算跟随系统，
-   * 其他非布尔值（例如字符串 "true"）按“没检测到代理就不打开”预选（偏安全）。
+   * 其他非布尔值（例如字符串 "true"）按“没检测到代理就不打开”预选（偏安全）。自己的代理写坏时同样只留类型，要用户重新填。
    */
   function netOf(p) {
+    if (p.remoteProxy != null && p.remoteProxy !== '') {
+      const ok = FP.rules.parseRemoteProxy(p.remoteProxy);
+      return { netMode: 'remote', proxyScheme: 'http', proxyPort: '', ...NO_REMOTE, ...(ok ? { remoteScheme: ok.scheme, remoteHost: ok.host, remotePort: String(ok.port) } : {}),
+        remoteUser: typeof p.remoteProxyUser === 'string' ? p.remoteProxyUser : '' };
+    }
+    return { ...NO_REMOTE, ...localOf(p) };
+  }
+  function localOf(p) {
     const raw = p.localProxy;
     if (raw != null && raw !== '') {
       const ok = FP.rules.parseLocalProxy(raw);
@@ -178,6 +214,8 @@
     if (p.fullVersion != null && R.fullVersion(p.fullVersion)) out.fullVersion = p.fullVersion;
     if (p.engine != null && R.engine(p.engine)) out.engine = p.engine;
     if (p.localProxy != null && p.localProxy !== '' && !R.parseLocalProxy(p.localProxy)) out.localProxy = p.localProxy;
+    if (p.remoteProxy != null && p.remoteProxy !== '' && (!R.parseRemoteProxy(p.remoteProxy) || p.localProxy)) out.remoteProxy = p.remoteProxy;
+    if (p.remoteProxy && p.remoteProxyUser != null && typeof p.remoteProxyUser !== 'string') out.remoteProxyUser = p.remoteProxyUser;
     if (p.requireProxy != null && typeof p.requireProxy !== 'boolean') out.requireProxy = p.requireProxy;
     return out;
   }
@@ -187,6 +225,10 @@
     if (k === 'gpu' && invalid.gpu === 'real') return '配置里是真实显卡（real），macOS / Linux 环境只能用按种子档案：请重新选择';
     if (k === 'localProxy') {
       const parts = [];
+      if ('remoteProxy' in invalid) {
+        return orig?.localProxy && FP.rules.parseRemoteProxy(invalid.remoteProxy) ? '配置里同时设了自己的代理和本机代理端口，只能用一个：请点选确认出口'
+          : `配置里的代理地址无效（原值 ${rawText(invalid.remoteProxy)}），不会自动改写：请重新填写，或重新选择出口`;
+      }
       if ('localProxy' in invalid) parts.push(`本机代理原值 ${rawText(invalid.localProxy)}`);
       if ('requireProxy' in invalid) parts.push(`requireProxy 原值 ${rawText(invalid.requireProxy)}`);
       const what = `配置里的值无效（${parts.join('；')}），不会自动改写`;
@@ -194,6 +236,7 @@
       return base?.netMode === 'require' ? `${what}：已按“没检测到代理就不打开”预选，请点选确认或改选其他出口`
         : `${what}：请点选确认出口`;
     }
+    if (k === 'remoteProxyUser') return `配置里的账号无效（原值 ${rawText(invalid.remoteProxyUser)}），不会自动改写：请重新填写`;
     return `配置里的值无效（原值 ${rawText(invalid[k])}），请重新选择`;
   }
   /** WebGL 显卡已经由用户定下：点过单选，或改了平台而现在是 macOS / Linux（只能按种子） */
@@ -201,7 +244,7 @@
   /** 无效原值所在的字段还在等用户选择 */
   const pendingInvalid = (k) => {
     if (k === 'gpu') return 'gpu' in invalid && !gpuChosen();
-    if (k === 'localProxy') return ('localProxy' in invalid || 'requireProxy' in invalid) && !userSlots.has('localProxy');
+    if (k === 'localProxy') return ('localProxy' in invalid || 'remoteProxy' in invalid || 'requireProxy' in invalid) && !userSlots.has('localProxy');
     return k in invalid && !userSlots.has(k);
   };
 
@@ -485,8 +528,18 @@
     else if (userSlots.has('fullVersion') && draft.fullVersion) patch.fullVersion = draft.fullVersion;
     if (draft.engine !== base.engine) patch.engine = draft.engine || null;
 
-    // 网络：本机代理与 requireProxy 一起决定；只有动过网络设置才写（打开时本机代理与 requireProxy: true 并存、原值无效都不算改动）
+    // 网络：自己的代理、本机代理与 requireProxy 一起决定；只有动过网络设置才写（打开时本机代理与 requireProxy: true 并存、原值无效都不算改动）
     if (userSlots.has('localProxy')) {
+      const remote = draft.netMode === 'remote';
+      const text = (v) => (typeof v === 'string' ? v : v == null ? '' : null);
+      const wantRemote = remote ? remoteUrl() : '', wantUser = remote ? draft.remoteUser : '', hadRemote = text(orig.remoteProxy);
+      // 手改的配置里没有地址却留着账号密码：这次选了出口，没用上的一起清掉（启动器不收没有地址的账号、没有账号的密码）
+      const stray = !orig.remoteProxy && (orig.remoteProxyUser != null || orig.hasRemoteProxyPassword);
+      if (wantRemote !== hadRemote?.toLowerCase() || (!remote && stray)) patch.remoteProxy = wantRemote || null;
+      // 去掉地址时账号密码、去掉账号时密码，启动器会一起删掉
+      if (remote && wantUser !== text(orig.remoteProxyUser)) patch.remoteProxyUser = wantUser || null;
+      if (remote && wantUser && draft.remotePassword) patch.remoteProxyPassword = draft.remotePassword;
+      else if (remote && orig.hasRemoteProxyPassword && (draft.remoteClear || (stray && !wantUser))) patch.remoteProxyPassword = null;
       const wantProxy = draft.netMode === 'local' ? proxyUrl() : '';
       const hadProxy = typeof orig.localProxy === 'string' ? orig.localProxy : orig.localProxy == null ? '' : null;
       if (wantProxy !== hadProxy) patch.localProxy = wantProxy || null;
@@ -509,7 +562,11 @@
     f.fullVersion = draft.fullVersion;
     if (draft.engine) f.engine = draft.engine;
     if (draft.netMode === 'local') f.localProxy = proxyUrl();
-    else if (draft.netMode === 'require') f.requireProxy = true;
+    else if (draft.netMode === 'remote') {
+      f.remoteProxy = remoteUrl();
+      if (draft.remoteUser) f.remoteProxyUser = draft.remoteUser;
+      if (draft.remoteUser && draft.remotePassword) f.remoteProxyPassword = draft.remotePassword;
+    } else if (draft.netMode === 'require') f.requireProxy = true;
     if (draft.group.trim()) f.group = draft.group.trim();
     if (draft.note.trim()) f.note = draft.note;
     return f;
@@ -538,6 +595,10 @@
       else { d.textContrast = STAND_IN.textContrast; d.textGamma = STAND_IN.textGamma; }
     }
     if (draft.netMode === 'local' && portError(draft.proxyPort)) unknown.proxy = true;
+    // 密码只用来保存；出口按现在填的代理算
+    p.hasRemoteProxyPassword = draft.netMode === 'remote' && !!draft.remoteUser && (!!draft.remotePassword || keepsPassword());
+    delete p.remoteProxyPassword;
+    p.exit = currentExit();
     p.derived = d;
     return { p, unknown };
   }
@@ -556,6 +617,7 @@
       cs, ts, cpu: cpuValue(cs), text: textValue(ts), p, unknown, twin, engine, gpu, gpuProfile,
       gpuMatch: gpuProfile ? FP.gpuMatch(gpuProfile, overview()) : 'unknown',
       shared: notes.find((n) => n.kind === 'proxy') || null,
+      zoneOff: notes.some((n) => n.kind === 'exit'),
       cjk: notes.find((n) => n.kind === 'cjk') || null,
     };
   }
@@ -606,6 +668,13 @@
       e.engine = 'engine' in invalid && draft.engine === base.engine ? invalidError('engine') : r.engine(draft.engine);
       if (pendingInvalid('localProxy')) e.localProxy = invalidError('localProxy');
       else if (draft.netMode === 'local') e.localProxy = portError(draft.proxyPort);
+      else if (draft.netMode === 'remote') {
+        e.remoteProxy = typedProxy() ? '' : hostError() || portError(draft.remotePort); // 整行代理在离开主机框、检测或保存时拆开
+        e.remoteProxyUser = pendingInvalid('remoteProxyUser') ? invalidError('remoteProxyUser')
+          : r.remoteProxyUser(draft.remoteUser) || (draft.remotePassword && !draft.remoteUser ? '填了密码也要填账号' : '')
+            || (hasSecret() && !draft.remoteUser && base?.netMode === 'remote' && !base.remoteUser ? '配置里有密码但没有账号，启动器会拒绝打开：请填写账号，或清除密码' : '');
+        e.remoteProxyPassword = r.remoteProxyPassword(draft.remotePassword);
+      }
       if (cpuSource() === 'custom' && !validCpu(draft.hardwareConcurrency)) e.hardwareConcurrency = 'CPU 线程取 1 – 1024 的整数';
       if (draft.memMode === 'custom' && !validMemory(draft.deviceMemory)) e.deviceMemory = '内存取值 0.25 – 32 GB';
     }
@@ -683,6 +752,11 @@
     return bucket != null ? `内存跟随电脑 ${num(bucket)} GB` : '内存跟随电脑';
   }
   function netSummary() {
+    if (draft.netMode === 'remote') {
+      const t = typedProxy(), host = t ? t.host : hostError() ? '' : remoteHost(), port = t ? t.port : draft.remotePort;
+      // 主机框里认不出来的内容可能带着密码：不放到摘要里
+      return `代理 ${FP.PROXY_LABEL[t?.scheme || draft.remoteScheme]} ${host ? `${host}${port ? `:${port}` : ''}` : draft.remoteHost.trim() ? '（主机不对）' : '（未填写）'}`;
+    }
     if (draft.netMode === 'local') return `本机代理 ${draft.proxyScheme === 'socks5' ? 'SOCKS5' : 'HTTP'} :${draft.proxyPort || '?'}`;
     return draft.netMode === 'require' ? '跟随系统，没代理不打开' : '跟随系统代理 / TUN';
   }
@@ -707,7 +781,7 @@
         + fixTag('fullVersion', 'engine')),
       'fp-region': sum([draft.timezone ? `${FP.city(draft.timezone)} ${FP.utcOffset(draft.timezone)}`.trim() : '未设置时区', draft.lang || '未设置语言'],
         regionBad ? tag('需修改', 'tag--warn') : ''),
-      'fp-net': sum([netSummary()], (m.shared ? tag('共用出口') : '') + fixTag('localProxy')),
+      'fp-net': sum([netSummary()], (m.shared ? tag('共用出口') : '') + (m.zoneOff ? tag('时区不符', 'tag--warn') : '') + fixTag('localProxy', 'remoteProxy', 'remoteProxyUser', 'remoteProxyPassword')),
       'fp-display': draft.canvas === 'noise' ? sum([gpuSummary(m)], tag('噪声模式', 'tag--warn') + gpuTag(m) + fixTag('gpu'))
         : sum([gpuSummary(m), naturalEngine() ? '自然模式' : '自然模式（未生效）', m.text ? `文字 ${f2(m.text.c)} / ${f2(m.text.g)}` : `文字 ${pendingNote(m.ts)}`],
           gpuTag(m) + (m.twin ? tag('文字参数重复', 'tag--warn') : '') + fixTag('gpu')),
@@ -938,6 +1012,10 @@
       parts.push(hint('打开前检查：要有覆盖 HTTPS、没有 PAC、例外列表里没有 * 的系统代理，或接管了外网路由、IPv6 也不绕过的 TUN，否则不打开'
         + `（PAC 不算：脚本可能让网站直连）；打开后代理退出仍可能直连。${systemNetText()}`, 'hint-localProxy'));
       if (risk.length) parts.push(hint(`现在打开会被拒绝：${risk.join('；')}。`, '', true));
+    } else if (mode === 'remote') {
+      parts.push(hint('打开前先登录这个代理，登录不上就不打开；中途断了网页就打不开，不会改走别的路（失效即断网）。域名由代理解析；开着系统代理时，先经过它去连这个代理。密码用 Windows 加密后只存在本机，不会导出。', 'hint-localProxy'));
+      parts.push(exitHtml());
+      if (m.shared) parts.push(hint(`${m.shared.title}：两个环境的出口很可能相同，网站看到同一个 IP。`, '', true));
     } else {
       parts.push(hint('只走这个端口：端口没在监听就不打开；代理中途退出时网页打不开，不会改走系统代理（失效即断网）。域名由代理解析。', 'hint-localProxy'));
       const c = proxyCheck && proxyCheck.url === proxyUrl() ? proxyCheck : null;
@@ -949,13 +1027,56 @@
           ? infobar('ok', `<b>端口 ${esc(r.port)} 正在监听</b>${o ? `${esc(o.name)}（PID ${esc(o.pid)}）` : '查不到是哪个程序在监听。'}`, true)
           : infobar('warn', `<b>端口 ${esc(r.port)} 没有程序在监听</b>现在打开这个环境会被拒绝；请先启动代理软件，或检查端口号。`, true));
       }
+      parts.push(exitHtml());
       if (m.shared) parts.push(hint(`与「${m.shared.with}」用同一个端口：两个环境的出口相同，网站看到同一个 IP。`, '', true));
     }
     return parts.join('');
   }
+
+  // ---------- 检测代理 ----------
+  /** 现在填的代理的出口：这次检测的结果，否则上次检测、那以后没换过代理的 */
+  function currentExit() {
+    const key = exitKey();
+    if (!key) return null;
+    return exitNow()?.result || (ctx.mode === 'edit' && orig?.exit && savedKey(orig) === key ? orig.exit : null);
+  }
+  /** 对应现在填的代理和密码的那次检测；填的改过以后就不算了 */
+  const exitNow = () => (exitCheck && exitCheck.key === exitKey() && exitCheck.turn === secretTurn ? exitCheck : null);
+  function exitHtml() {
+    const c = exitNow();
+    if (c?.busy) return '<div class="fhint" style="display:flex;align-items:center;gap:8px"><span class="ring" aria-hidden="true"></span>正在登录代理，看它从哪里出去…</div>';
+    if (c?.error) {
+      // 类型选错时启动器会说出是哪一种：直接给个按钮
+      const type = draft.netMode === 'remote' && !readOnly() ? /请把类型改成 (HTTPS?|SOCKS5)/.exec(c.error)?.[1] : null;
+      return infobar('warn', `<b>代理不能用</b>${esc(c.error)}${type ? `<div class="infobar__acts"><button type="button" class="btn btn--sm" data-ed="use-type" data-value="${type.toLowerCase()}">改成 ${type}</button></div>` : ''}`, true);
+    }
+    const x = currentExit();
+    if (!x) return '';
+    const fresh = !!c?.result;
+    const lines = [], acts = [];
+    lines.push([x.org, x.timezone && `时区 ${x.timezone}`, fresh ? `接通用了 ${num(x.ms / 1000)} 秒` : `${FP.relTime(x.checkedAt)}检测的`,
+      fresh && x.via && `先经过系统代理 ${x.via.replace(/^http:\/\//, '')}`].filter(Boolean).join(' · '));
+    if (fresh && x.previous && x.previous.ip !== x.ip) lines.push(`和上次检测的不同：上次是 ${[x.previous.ip, FP.exitPlace(x.previous)].filter(Boolean).join('，')}（${FP.relTime(x.previous.checkedAt)}）。`);
+    let warn = false;
+    if (fresh && x.rotating) {
+      warn = true;
+      lines.push('两条连接看到的 IP 不同：这个代理每次连接都换出口，用来登录账号容易被当成异常。请在代理账号里加上会话（session）参数，或换成固定 IP 的代理。');
+    }
+    if (!FP.proxy.zoneKnown(x)) {
+      if (fresh) { warn = true; lines.push(x.timezone ? '内核不认识出口的时区，没法和环境的时区核对。' : '没有查到出口的时区，没法和环境的时区核对。'); }
+    } else if (FP.zonesDiffer(x.timezone, draft.timezone)) {
+      warn = true;
+      lines.push(`环境的时区是 ${FP.city(draft.timezone)}（${FP.utcOffset(draft.timezone)}），和出口所在地不符，网站一比对就能发现。`);
+      acts.push(`<button type="button" class="btn btn--sm" data-ed="use-exit-zone">时区改成${esc(FP.city(x.timezone))}</button>`);
+    }
+    const lang = FP.langOfCountry(x.country);
+    if (lang && lang !== draft.lang) acts.push(`<button type="button" class="btn btn--sm" data-ed="use-exit-lang" title="${esc(FP.countryName(x.country))}最常见的浏览器语言">语言改成${esc(FP.langLabel(lang))}</button>`);
+    return infobar(warn ? 'warn' : 'ok', `<b>出口 ${esc([x.ip, FP.exitPlace(x)].filter(Boolean).join(' · '))}</b>${lines.map(esc).join('<br>')}${
+      acts.length && !readOnly() ? `<div class="infobar__acts">${acts.join('')}</div>` : ''}`, true);
+  }
   function netBody(m, ro) {
     const mode = draft.netMode;
-    const local = mode === 'local' ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:6px 0 0 28px">
+    const local = mode === 'local' ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:4px 0 4px 28px">
         <label class="combo" style="width:116px"><select data-f="proxyScheme" aria-label="代理协议"${ro ? ' disabled' : ''}>
           <option value="http"${draft.proxyScheme === 'http' ? ' selected' : ''}>HTTP</option><option value="socks5"${draft.proxyScheme === 'socks5' ? ' selected' : ''}>SOCKS5</option>
         </select>${icon('chevronDown')}</label>
@@ -964,12 +1085,33 @@
           placeholder="${pendingInvalid('localProxy') ? '端口' : '7890'}"
           autocomplete="off" spellcheck="false" style="width:96px" aria-label="端口" ${describe('localProxy')}${ro ? ' readonly' : ''}>
         <button type="button" class="btn" data-ed="check-port"${ro || portError(draft.proxyPort) || proxyCheck?.busy ? ' disabled' : ''}>${icon('refresh')}检测端口</button>
+        <button type="button" class="btn" data-ed="check-exit" title="经这个端口看一次出口 IP 和时区"${canCheckExit() ? '' : ' disabled'}>${icon('world')}检测出口</button>
       </div>` : '';
+    const input = (f, slot, placeholder, label, attrs = '') => `<input class="input${errors[slot] ? ' is-error' : ''}" data-f="${f}" value="${esc(draft[f])}" placeholder="${esc(placeholder)}"
+        autocomplete="off" spellcheck="false" aria-label="${label}" aria-describedby="err-${slot}" aria-invalid="${errors[slot] ? 'true' : 'false'}"${ro ? ' readonly' : ''}${attrs}>`;
+    const remote = mode === 'remote' ? `<div class="proxy-form">
+        <div class="proxy-form__row">
+          <label class="combo proxy-form__type"><select data-f="remoteScheme" aria-label="代理类型"${ro ? ' disabled' : ''}>${
+            [['http', 'HTTP'], ['socks5', 'SOCKS5'], ['https', 'HTTPS（到代理也加密）']].map(([v, l]) => `<option value="${v}"${draft.remoteScheme === v ? ' selected' : ''}>${l}</option>`).join('')
+          }</select>${icon('chevronDown')}</label>
+          ${input('remoteHost', 'remoteProxy', '主机', '代理主机', ' maxlength="1200"')}<span class="weak">:</span>
+          ${input('remotePort', 'remoteProxy', '端口', '代理端口', ' inputmode="numeric" maxlength="5"')}
+        </div>${errSlot('remoteProxy')}
+        <div class="proxy-form__row">
+          ${input('remoteUser', 'remoteProxyUser', '账号，没有就留空', '代理账号')}
+          ${input('remotePassword', 'remoteProxyPassword', passwordHint(), '代理密码')}
+          <button type="button" class="btn btn--subtle" data-ed="clear-password" title="去掉已保存的密码"${canClearPassword() ? '' : ' hidden'}>清除密码</button>
+        </div>${errSlot('remoteProxyUser')}${errSlot('remoteProxyPassword')}
+        <div class="proxy-form__row">
+          <button type="button" class="btn" data-ed="check-exit" title="登录这个代理，看出口 IP、位置和时区"${canCheckExit() ? '' : ' disabled'}>${icon('world')}检测代理</button>
+          <span class="fhint">代理商给的整行（例如 主机:端口:账号:密码）可以直接粘贴到主机框。</span>
+        </div></div>` : '';
     return srow('localProxy', '出口', '', `<div class="srow__more">
         ${radioGroup('lbl-localProxy', radio('netMode', 'system', '跟随系统代理 / TUN（默认）', mode === 'system', ro)
           + radio('netMode', 'require', '跟随系统，没检测到代理就不打开', mode === 'require', ro)
-          + radio('netMode', 'local', '本机代理端口', mode === 'local', ro), true)}
-        ${local}<div data-live="proxy">${proxyLive(m)}</div></div>`);
+          + radio('netMode', 'remote', '自己的代理（HTTP / SOCKS5，可以带账号密码）', mode === 'remote', ro) + remote
+          + radio('netMode', 'local', '本机代理端口', mode === 'local', ro) + local, true)}
+        <div data-live="proxy">${proxyLive(m)}</div></div>`);
   }
 
   // ---------- 显示与图形 ----------
@@ -1155,6 +1297,10 @@
     if (draft) validate();
     const title = headTitle();
     listsShown = draft ? listsHtml() : '';
+    footShown = footHtml();
+    // 应用接着就用返回的内容换掉旧的表单
+    drawing = true;
+    queueMicrotask(() => { drawing = false; });
     return `<div class="edit">
       <div class="edit-head">
         <nav class="crumbs" aria-label="位置"><button type="button" class="crumb-link" data-ed="back" title="返回环境列表">环境</button>${icon('chevronRight')}<span
@@ -1164,7 +1310,7 @@
         ${draft ? `<button type="button" class="btn" data-ed="randomize" title="换一个随机种子，并按新种子重新生成 CPU 线程和文字渲染参数"${readOnly() ? ' disabled' : ''}>${icon('shuffle')}随机生成指纹</button>` : ''}
       </div>
       <div class="edit-scroll" id="edit-scroll">${draft ? renderForm() : missingHtml()}</div>
-      <div class="edit-foot" id="edit-foot">${footHtml()}</div>
+      <div class="edit-foot" id="edit-foot">${footShown}</div>
       <div id="ed-lists" hidden>${listsShown}</div>
     </div>`;
   }
@@ -1214,10 +1360,10 @@
   }
 
   function renderFoot() {
-    const foot = $('#edit-foot');
-    if (!foot) return;
+    const foot = $('#edit-foot'), html = footHtml();
+    if (!foot || html === footShown) return;
     const f = foot.contains(document.activeElement) ? captureFocus() : null;
-    foot.innerHTML = footHtml();
+    foot.innerHTML = footShown = html;
     restoreFocus(f);
   }
 
@@ -1229,7 +1375,8 @@
     if (!scroll) return;
     const f = captureFocus();
     const top = scroll.scrollTop;
-    scroll.innerHTML = renderForm();
+    drawing = true;
+    try { scroll.innerHTML = renderForm(); } finally { drawing = false; }
     scrollToTop(scroll, top);
     renderFoot();
     const head = $('#edit-head-state');
@@ -1247,7 +1394,7 @@
   }
 
   // 输入框 → 它的错误位置；输入时只更新这些，不重画输入框
-  const TEXT_FIELDS = [['name', 'name'], ['seed', 'seed'], ['timezone', 'timezone'], ['langCustom', 'lang'], ['group', 'group'], ['note', 'note'], ['proxyPort', 'localProxy']];
+  const TEXT_FIELDS = [['remoteHost', 'remoteProxy'], ['remotePort', 'remoteProxy'], ['remoteUser', 'remoteProxyUser'], ['remotePassword', 'remoteProxyPassword'], ['name', 'name'], ['seed', 'seed'], ['timezone', 'timezone'], ['langCustom', 'lang'], ['group', 'group'], ['note', 'note'], ['proxyPort', 'localProxy']];
   /** 输入文字、拖动滑块：只更新错误、摘要、说明、参数与底栏，不重画输入框 */
   function soft() {
     validate();
@@ -1275,6 +1422,12 @@
     }
     const port = $('.edit [data-ed="check-port"]');
     if (port) port.disabled = readOnly() || !!portError(draft.proxyPort) || !!proxyCheck?.busy;
+    const exit = $('.edit [data-ed="check-exit"]');
+    if (exit) exit.disabled = !canCheckExit();
+    const secret = $('.edit [data-f="remotePassword"]');
+    if (secret) secret.placeholder = passwordHint();
+    const clear = $('.edit [data-ed="clear-password"]');
+    if (clear) clear.hidden = !canClearPassword();
     const box = $('[data-twin]');
     if (box) box.innerHTML = twinHtml(m);
     const args = argsOf(m);
@@ -1306,7 +1459,8 @@
     serverErrors = {};
     const orphans = [];
     for (const [k, v] of Object.entries(fields || {})) {
-      const slot = SLOT[k] || k;
+      // 自己的代理的输入框只在选了它时才有：选着别的出口时，它的错误显示在「出口」这一行
+      const slot = SLOT[k] || (k.startsWith('remoteProxy') && draft.netMode !== 'remote' ? 'localProxy' : k);
       const visible = slot === 'text' ? draft.canvas !== 'noise' : BASE_SLOTS.has(slot) || !!CARD_OF[slot];
       if (visible) serverErrors[slot] = String(v);
       else orphans.push(String(v));
@@ -1331,6 +1485,7 @@
 
   async function save(launchAfter) {
     if (saving || !ctx || !draft || seedLoading) return;
+    splitHost();
     const b = busy();
     const created = ctx.mode === 'create';
     if (b === 'opening' || (b === 'running' && (launchAfter || created || lockedChanges()))) return;
@@ -1397,7 +1552,7 @@
       FP.app.notify(created ? '已创建，但刷新列表失败' : '已保存，但刷新列表失败', { sub: err?.message || String(err), type: 'warning', ms: 5000 });
       if (FP.state.page === 'edit') FP.app.navigate('profiles', { force: true });
     } finally {
-      if (s === session) saving = false;
+      if (s === session) { saving = false; if (FP.state.page !== 'edit') leave(); }
     }
   }
 
@@ -1430,6 +1585,65 @@
     soft();
   }
 
+  const canCheckExit = () => !!(exitKey() || typedProxy()) && !exitNow()?.busy && !errors.remoteProxyUser && !errors.remoteProxyPassword;
+  /** 「检测代理」：经代理看出口。运行中的环境也能查（只读表单，不改什么）；结果对应当时填的代理 */
+  async function checkExit() {
+    if (!draft) return;
+    splitHost();
+    if (!exitKey() || !canCheckExit()) return;
+    const s = session, key = exitKey(), turn = secretTurn;
+    const target = draft.netMode === 'local' ? { localProxy: proxyUrl() } : { remoteProxy: remoteUrl(), remoteProxyUser: draft.remoteUser };
+    if (ctx.mode === 'edit') target.name = ctx.name;
+    // 没有输入新密码时不带这一项：启动器用这个环境已保存的密码
+    if (draft.netMode === 'remote' && !keepsPassword()) target.remoteProxyPassword = draft.remoteUser ? draft.remotePassword : '';
+    if (draft.netMode === 'remote' && draft.remotePassword) target.remoteProxyPassword = draft.remotePassword;
+    // 上一次还没有结果、填的又改了：不等它
+    exitCheck?.stop?.abort();
+    const mine = exitCheck = { key, turn, busy: true, result: null, error: '', stop: new AbortController() };
+    soft();
+    let next;
+    try { next = { result: await FP.proxy.check(target, { signal: mine.stop.signal }), error: '' }; } catch (err) {
+      next = { result: null, error: err?.fields ? Object.values(err.fields)[0] : err?.message || String(err) };
+    }
+    if (s !== session || exitCheck !== mine) return;
+    exitCheck = { ...next, key, turn, busy: false };
+    // 检测的就是这个环境存着的代理时，启动器已经记下出口（exit.json）：列表里的跟着更新
+    const p = next.result && profile();
+    if (p && savedKey(p) === key) p.exit = Object.fromEntries(['ip', 'country', 'region', 'city', 'org', 'timezone', 'checkedAt'].map((k) => [k, next.result[k]]));
+    soft();
+  }
+  /** 把一整行代理填进表单；只有“主机:端口”时账号密码不动 */
+  function applyProxy(p) {
+    draft.remoteScheme = p.scheme || draft.remoteScheme;
+    draft.remoteHost = p.host;
+    draft.remotePort = String(p.port);
+    mark('localProxy');
+    mark('remoteProxy');
+    if (p.user) {
+      Object.assign(draft, { remoteUser: p.user, remotePassword: p.password, remoteClear: !p.password });
+      secretTurn++;
+      mark('remoteProxyUser');
+      mark('remoteProxyPassword');
+    }
+    // 写进现有的输入框，不重画：焦点、正在进行的点击都不受影响
+    for (const f of ['remoteScheme', 'remoteHost', 'remotePort', 'remoteUser', 'remotePassword']) {
+      const el = $(`.edit [data-f="${f}"]`);
+      if (el && el.value !== draft[f]) el.value = draft[f];
+    }
+    soft();
+  }
+  /** 主机框里是手打的“主机:端口”或整行代理：拆开填进各个框 */
+  function splitHost() {
+    const p = draft && !readOnly() && typedProxy();
+    if (p) applyProxy(p);
+  }
+  /** 离开编辑页：还没有结果的检测不等了；输入过的密码不留着（正在保存时等存完） */
+  function leave() {
+    exitCheck?.stop?.abort();
+    exitCheck = null;
+    if (draft && !saving) draft.remotePassword = '';
+  }
+
   function toggleCard(t) {
     const id = t.dataset.cardId;
     if (open.has(id)) open.delete(id); else open.add(id);
@@ -1441,7 +1655,12 @@
     if (group === 'canvas') { draft.canvas = value === 'noise' ? 'noise' : 'natural'; mark('canvas'); return; }
     if (group === 'gpu') { draft.gpu = value === 'seed' ? 'seed' : 'real'; mark('gpu'); return; }
     if (group === 'fullVersion') { draft.fullVersion = value === 'seed' ? 'seed' : 'engine'; mark('fullVersion'); return; }
-    if (group === 'netMode') { draft.netMode = NET_MODES.includes(value) ? value : 'system'; mark('localProxy'); return; }
+    if (group === 'netMode') {
+      draft.netMode = NET_MODES.includes(value) ? value : 'system';
+      mark('localProxy');
+      for (const k of ['remoteProxy', 'remoteProxyUser', 'remoteProxyPassword']) delete serverErrors[k]; // 账号的无效原值要改过才算处理了
+      return;
+    }
     if (group === 'cpuMode') {
       if (value === 'custom' && draft.hardwareConcurrency == null) {
         draft.hardwareConcurrency = cpuValue() ?? suggestion()?.hardwareConcurrency ?? derived.hardwareConcurrency ?? 8;
@@ -1509,11 +1728,28 @@
     if (act === 'toggle-card') { toggleCard(t); return; }
     if (act === 'copy-args') { copyArgs(); return; }
     if (act === 'save' || act === 'save-launch') { save(act === 'save-launch'); return; }
+    if (act === 'check-exit') { checkExit(); return; }
     if (!draft || readOnly()) return;
     const s = session;
     if (act === 'platform') { draft.platform = t.dataset.value; mark('platform'); }
     else if (act === 'tz') { draft.timezone = t.dataset.value; mark('timezone'); }
     else if (act === 'check-port') { checkPort(); return; }
+    else if (act === 'clear-password') { draft.remoteClear = true; secretTurn++; mark('localProxy'); mark('remoteProxyPassword'); }
+    else if (act === 'use-type') { draft.remoteScheme = FP.PROXY_LABEL[t.dataset.value] ? t.dataset.value : draft.remoteScheme; mark('localProxy'); refresh(); checkExit(); return; }
+    else if (act === 'use-exit-zone') {
+      const x = currentExit();
+      if (!x?.timezone) return;
+      draft.timezone = x.timezone;
+      mark('timezone');
+      FP.app.notify(`时区已改成${FP.city(x.timezone)}`, { sub: '保存后生效', type: 'info', ms: 1800 });
+    } else if (act === 'use-exit-lang') {
+      const lang = FP.langOfCountry(currentExit()?.country);
+      if (!lang) return;
+      draft.lang = lang;
+      draft.langMode = FP.LANGS[lang] ? 'list' : 'custom';
+      mark('lang');
+      FP.app.notify(`语言已改成${FP.langLabel(lang)}`, { sub: '保存后生效', type: 'info', ms: 1800 });
+    }
     else if (act === 'random-seed') {
       const seed = await newSeed();
       if (seed == null || s !== session) return;
@@ -1540,6 +1776,22 @@
     if (t && e.target === t && (e.key === 'Enter' || e.key === ' ') && !(e.ctrlKey || e.metaKey)) { e.preventDefault(); toggleCard(t); }
     // 端口框里按 Enter 直接检测
     if (e.key === 'Enter' && !(e.ctrlKey || e.metaKey) && e.target.dataset?.f === 'proxyPort' && !e.isComposing) { e.preventDefault(); checkPort(); }
+    // 代理的输入框里按 Enter 检测代理
+    if (e.key === 'Enter' && !(e.ctrlKey || e.metaKey) && /^remote/.test(e.target.dataset?.f || '') && !e.isComposing) { e.preventDefault(); checkExit(); }
+  });
+
+  /** 整行代理粘贴到主机框：拆开填好 */
+  content.addEventListener('paste', (e) => {
+    if (FP.state.page !== 'edit' || !draft || readOnly() || e.target.dataset?.f !== 'remoteHost') return;
+    const p = FP.rules.parseProxyText(e.clipboardData?.getData('text'));
+    if (!p) return; // 只是主机名：照常粘贴
+    e.preventDefault();
+    applyProxy(p);
+    if (p.user) checkExit();
+  });
+  // 手打的“主机:端口”或整行：离开主机框时拆开。窗口失去焦点（activeElement 不变）不算离开，可能是去别处看剩下的
+  content.addEventListener('focusout', (e) => {
+    if (FP.state.page === 'edit' && !drawing && e.target.dataset?.f === 'remoteHost' && document.activeElement !== e.target) splitHost();
   });
 
   // Ctrl+Enter 保存：与「保存」按钮同一个条件（保存中、出错、只读时不响应），确认框打开时也不响应
@@ -1568,6 +1820,13 @@
     else if (f === 'timezone') { draft.timezone = t.value; mark('timezone'); soft(); }
     else if (f === 'langCustom') { draft.lang = t.value; mark('lang'); soft(); }
     else if (f === 'proxyPort') { draft.proxyPort = t.value.trim(); mark('localProxy'); soft(); }
+    else if (f === 'remoteHost' || f === 'remotePort' || f === 'remoteUser' || f === 'remotePassword') {
+      draft[f] = f === 'remotePassword' ? t.value : t.value.trim();
+      if (f === 'remotePassword') secretTurn++;
+      mark('localProxy');
+      mark({ remoteUser: 'remoteProxyUser', remotePassword: 'remoteProxyPassword' }[f] || 'remoteProxy');
+      soft();
+    }
     else if (f === 'textContrast' || f === 'textGamma') {
       draft[f] = Number(t.value);
       touched.text = true;
@@ -1582,7 +1841,7 @@
   });
 
   content.addEventListener('change', (e) => {
-    if (FP.state.page !== 'edit' || !ctx || !draft || readOnly()) return;
+    if (FP.state.page !== 'edit' || !ctx || !draft || drawing || readOnly()) return;
     const t = e.target;
     if (t.dataset.radio) { onRadio(t.dataset.radio, t.value); rerender(); return; }
     const f = t.dataset.f;
@@ -1592,6 +1851,7 @@
       else { draft.langMode = 'list'; draft.lang = t.value; }
       mark('lang');
     } else if (f === 'proxyScheme') { draft.proxyScheme = t.value === 'socks5' ? 'socks5' : 'http'; mark('localProxy'); }
+    else if (f === 'remoteScheme') { draft.remoteScheme = FP.PROXY_LABEL[t.value] ? t.value : 'http'; mark('localProxy'); mark('remoteProxy'); }
     else if (f === 'hardwareConcurrency') { draft.hardwareConcurrency = finite(t.value); touched.cpu = true; mark(f); }
     else if (f === 'deviceMemory') { draft.deviceMemory = finite(t.value); mark(f); }
     else return; // 文本框（时区、端口等）在 input 里已经处理；失去焦点时不整页重画，免得吞掉正在进行的点击
@@ -1599,7 +1859,7 @@
   });
 
   FP.editor = {
-    start, render, mounted,
+    start, render, mounted, leave,
     isDirty() {
       if (!ctx || !draft || committed) return false;
       if (ctx.mode === 'create') return changed;

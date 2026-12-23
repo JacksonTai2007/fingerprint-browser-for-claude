@@ -7,6 +7,7 @@ Start-Process、Get-CimInstance、Read-Host 等由包装脚本替换。大批校
 import contextlib
 import ctypes
 from datetime import datetime
+import functools
 import hashlib
 import io
 import json
@@ -83,6 +84,19 @@ function Start-Process {
     param([string]$FilePath, [string[]]$ArgumentList, [string]$WorkingDirectory)
     [void]$script:TestLaunches.Add([ordered]@{ FilePath = $FilePath; Arguments = [string[]]$ArgumentList; WorkingDirectory = $WorkingDirectory })
 }
+# 代理转发程序换成假的：记下交给它的东西；回答取自用例的 relay，第一次问时还没有回答
+$script:TestRelays = New-Object System.Collections.ArrayList
+function Start-FpRelay($Proxy, [string]$Via, [string]$Data, [string[]]$Urls) {
+    [void]$script:TestRelays.Add([ordered]@{ Url = $Proxy.Url; User = $Proxy.User; Secret = $Proxy.Secret; Via = $Via; Data = $Data; Urls = $Urls })
+    return [pscustomobject]@{ Asked = 0 }
+}
+function Receive-FpRelay($Relay, [int]$WaitMs = 0) {
+    $Relay.Asked++
+    if ($Relay.Asked -eq 1) { return $null }
+    $reply = @{}
+    foreach ($p in $case.relay.PSObject.Properties) { $reply[$p.Name] = [string]$p.Value }
+    return $reply
+}
 function Read-TestFile([string]$Path) { if (Test-Path -LiteralPath $Path -PathType Leaf) { return [IO.File]::ReadAllText($Path) }; return $null }
 $utf8 = New-Object Text.UTF8Encoding $false
 $results = New-Object System.Collections.ArrayList
@@ -110,6 +124,7 @@ foreach ($case in $cases) {
     if ($case.name) { $params['Name'] = [string]$case.name }
     if ($null -ne $case.net) { $params['Net'] = $case.net }
     $count = $script:TestLaunches.Count
+    $relays = $script:TestRelays.Count
     try {
         switch ($case.op) {
             'launch' {
@@ -131,6 +146,7 @@ foreach ($case in $cases) {
     }
     $r.launches = $script:TestLaunches.Count - $count
     if ($r.launches) { $r.launch = $script:TestLaunches[$script:TestLaunches.Count - 1] }
+    $r.relays = [object[]]@($script:TestRelays | Select-Object -Skip $relays)
     if ($dir) {
         $r.dir = Test-Path -LiteralPath $dir
         $r.config = Read-TestFile (Join-Path $dir 'fingerprint.json')
@@ -356,7 +372,8 @@ def launch_args(root, name, cfg, engine, urls=(), version=VERSION):
     args += [f'--lang={lang}', f'--accept-lang={lang},{primary}' if primary.lower() != lang.lower() else f'--accept-lang={lang}']
     if cfg.get('localProxy'):
         args.append(f'--proxy-server={cfg["localProxy"]}')
-    args.append(f'--load-extension="{root / "extensions/claude-privacy"}"')
+    if cfg.get('remoteProxy'):  # 浏览器连本机的转发程序（用例里它总是回答端口 54321）
+        args.append('--proxy-server=socks5://127.0.0.1:54321')
     if urls:
         args += ['--', *urls]
     return args
@@ -484,11 +501,11 @@ def probe(root, cases):
     return {r['id']: r for r in results}
 
 
-def case(cid, op='launch', name='N', config=None, params=None, net=None, procs=None, state=None, fresh=True, code=None):
+def case(cid, op='launch', name='N', config=None, params=None, net=None, procs=None, state=None, fresh=True, code=None, relay=None):
     c = {'id': cid, 'op': op, 'fresh': fresh, 'name': name}
     if config is not None:
         c['config'] = config if isinstance(config, str) else json.dumps(config, ensure_ascii=False)
-    for key, value in (('params', params), ('net', net), ('procs', procs), ('state', state), ('code', code)):
+    for key, value in (('params', params), ('net', net), ('procs', procs), ('state', state), ('code', code), ('relay', relay)):
         if value is not None:
             c[key] = value
     return c
@@ -508,12 +525,13 @@ def cli(root, name, params=None, *, extra_env=None):
     return result.returncode, output, launch
 
 
-def main():
+def launches(part):
+    """真实路径（wrapper.ps1 → fp.ps1）一次次启动。part：flows（菜单、内核选择、身份参数、[E]、-Seed）、config 1 / config 2（配置里的坏值）、
+    command（命令行传进来的值）、install（install.ps1）。各段各用自己的目录，互不依赖。"""
     with tempfile.TemporaryDirectory(prefix='fp-source-test-') as directory:
         root = Path(directory).resolve()
         make_engine(root, 'chromium')
         shutil.copy2(SOURCE / 'fp.ps1', root / 'fp.ps1')
-        shutil.copytree(SOURCE / 'extensions', root / 'extensions')
         shutil.copytree(SOURCE / 'data', root / 'data')
         wrapper = root / 'wrapper.ps1'
         wrapper.write_text(WRAPPER, encoding='utf-8-sig')
@@ -592,15 +610,13 @@ def main():
             assert f'--timezone={cfg["timezone"]}' in args
             assert f'--lang={cfg["lang"]}' in args
             assert f'--user-data-dir="{root / "profiles" / selected / "data"}"' in args
-            assert [a for a in args if a.startswith('--load-extension=')] == [
-                f'--load-extension="{root / "extensions/claude-privacy"}"']
-            assert not any(a.startswith(('--proxy-', '--no-proxy-', '--host-resolver-',
+            assert not any(a.startswith(('--load-extension', '--proxy-', '--no-proxy-', '--host-resolver-',
                                          '--host-rules', '--test-type', '--disable-infobars')) for a in args)
             assert '--disable-quic' in args
-            # No value may smuggle in a switch: only the two quoted paths may hold spaces, and URLs follow '--'.
+            # No value may smuggle in a switch: only the quoted profile path may hold spaces, and URLs follow '--'.
             assert not any(a.startswith(('--remote-debugging', '--no-sandbox', '--disable-web-security'))
                            for a in args), args
-            assert all(a.startswith(('--user-data-dir="', '--load-extension="')) or
+            assert all(a.startswith('--user-data-dir="') or
                        not re.search(r'[\s"\x00-\x1f\x7f]', a) for a in args), args
             assert args[len(args) - len(urls) - 1:] == ['--', *urls] if urls else '--' not in args, args
             spoofing = [a for a in args if a.startswith('--disable-spoofing')]
@@ -648,138 +664,207 @@ def main():
             assert cfg['gpu'] == 'real' and cfg['fullVersion'] == 'engine', cfg
             return cfg
 
-        run(['1'], 'Account A')
-        run(['2'], 'Account B')
-        used_before_c = used_text(root, False, 'Account C')
-        run(['N', 'Account C', '', ''], 'Account C')
-        cfg_c = config('Account C')
-        assert (cfg_c['textContrast'], cfg_c['textGamma']) == new_text(cfg_c['seed'], used_before_c)
-        assert cfg_c['hardwareConcurrency'] == new_cpu(cfg_c['seed'])
-        assert cfg_c['gpu'] == 'real' and cfg_c['fullVersion'] == 'engine', cfg_c
-        run(['N', 'Account D', '2', 'zh-CN'], 'Account D')
-        cfg_d = check_new('Account D')
-        assert cfg_d['timezone'] == 'America/Los_Angeles' and cfg_d['lang'] == 'zh-CN', cfg_d
-        for name in ('Account E', 'Account F', 'Account G', 'Account H'):
-            run([], name, name=name)
-        run([], 'Bad Seed', name='Bad Seed', success=False)
-        assert 'seed' in outputs[-1] and 'shop-b' in outputs[-1], outputs[-1]
-        bad_original = original.pop(root / 'profiles/Bad Seed/fingerprint.json')
-        run([], 'Bad Seed', name='Bad Seed', seed=13579)
-        assert config('Bad Seed')['seed'] == 13579, 'the -Seed repair path for a non-numeric seed failed'
-        (root / 'profiles/Bad Seed/fingerprint.json').write_bytes(bad_original)
-        original[root / 'profiles/Bad Seed/fingerprint.json'] = bad_original
-        print('PASS: existing/new menu flow, timezone presets, user-chosen lang, exact new-environment fields (gpu real, '
-              'fullVersion engine), noise/macos rules, clear error for a non-numeric seed, state.json after every launch')
-        make_engine(root, 'chromium-canvas-fixed-150')
-        run(['1'], 'Account A')
-        run(['2'], 'Account B')
-        make_engine(root, 'chromium-canvas-font-fixed-150')
-        run(['1'], 'Account A')
-        run(['2'], 'Account B')
-        print('PASS: existing environments select repaired engine with Canvas + CJK font filter enabled')
+        if part == 'flows':
+            run(['1'], 'Account A')
+            run(['2'], 'Account B')
+            used_before_c = used_text(root, False, 'Account C')
+            run(['N', 'Account C', '', ''], 'Account C')
+            cfg_c = config('Account C')
+            assert (cfg_c['textContrast'], cfg_c['textGamma']) == new_text(cfg_c['seed'], used_before_c)
+            assert cfg_c['hardwareConcurrency'] == new_cpu(cfg_c['seed'])
+            assert cfg_c['gpu'] == 'real' and cfg_c['fullVersion'] == 'engine', cfg_c
+            run(['N', 'Account D', '2', 'zh-CN'], 'Account D')
+            cfg_d = check_new('Account D')
+            assert cfg_d['timezone'] == 'America/Los_Angeles' and cfg_d['lang'] == 'zh-CN', cfg_d
+            for name in ('Account E', 'Account F', 'Account G', 'Account H'):
+                run([], name, name=name)
+            run([], 'Bad Seed', name='Bad Seed', success=False)
+            assert 'seed' in outputs[-1] and 'shop-b' in outputs[-1], outputs[-1]
+            bad_original = original.pop(root / 'profiles/Bad Seed/fingerprint.json')
+            run([], 'Bad Seed', name='Bad Seed', seed=13579)
+            assert config('Bad Seed')['seed'] == 13579, 'the -Seed repair path for a non-numeric seed failed'
+            (root / 'profiles/Bad Seed/fingerprint.json').write_bytes(bad_original)
+            original[root / 'profiles/Bad Seed/fingerprint.json'] = bad_original
+            print('PASS: existing/new menu flow, timezone presets, user-chosen lang, exact new-environment fields (gpu real, '
+                  'fullVersion engine), noise/macos rules, clear error for a non-numeric seed, state.json after every launch')
+            make_engine(root, 'chromium-canvas-fixed-150')
+            run(['1'], 'Account A')
+            run(['2'], 'Account B')
+            make_engine(root, 'chromium-canvas-font-fixed-150')
+            run(['1'], 'Account A')
+            run(['2'], 'Account B')
+            print('PASS: existing environments select repaired engine with Canvas + CJK font filter enabled')
+            make_engine(root, 'chromium-privacy-150')
+            first_a = run(['1'], 'Account A')
+            assert run([], 'Account A', name='Account A') == first_a, 'natural-mode identity is not stable'
+            for name in ('Account B', 'Account C', 'Account E', 'Account F', 'Account G', 'Account H'):
+                run([], name, name=name)
+            run([], 'Twin 1', name='Twin 1')
+            assert '文字渲染参数相同' in outputs[-1] and 'Twin 2' in outputs[-1], outputs[-1]
+            run([], 'Account A', name='Account A')
+            assert '文字渲染参数相同' not in outputs[-1], outputs[-1]
+            # A new environment whose first candidate is taken skips to the next free pair.
+            used = used_text(root, True, 'Dedup')
+            total = len(CONTRAST) * len(GAMMA)
+            dedup_seed = next(s for s in range(1, 200000) if (
+                CONTRAST[(seed_hash(s, 'textParams') % total) % len(CONTRAST)],
+                GAMMA[(seed_hash(s, 'textParams') % total) // len(CONTRAST)]) in used)
+            run([], 'Dedup', name='Dedup', seed=dedup_seed)
+            check_new('Dedup')
+            # A profile name ending in '.' is the same directory; it is not its own twin.
+            run([], 'Shop.', name='Shop.')
+            run([], 'Shop.', name='Shop.')
+            assert '文字渲染参数相同' not in outputs[-1], outputs[-1]
+            print('PASS: privacy engine natural mode (exact derived text/CPU/memory, stable, noise and macos rules, twin warning, dedup, no self-twin)')
+            before = (root / 'profiles/Account A/data/Default/Preferences').read_bytes()
+            run([], 'Account A', name='Account A', running=True, success=False)
+            assert (root / 'profiles/Account A/data/Default/Preferences').read_bytes() == before
+            print('PASS: a running profile refuses to launch without changing its live preferences')
+
+            # Test interactive [E] edit flow on Account C (without touching Account A/B)
+            edit_answers = root / 'edit_answers.json'
+            edit_answers.write_text(json.dumps(['E', '3', '3', 'zh-CN', '']), encoding='utf-8')
+            edit_result = root / 'edit_result.json'
+            edit_env = os.environ | {'TEST_ROOT': str(root), 'TEST_RESULT': str(edit_result),
+                                     'TEST_ANSWERS': str(edit_answers), 'TEST_NAME': '', 'TEST_RUNNING': '0'}
+            res_edit = powershell(wrapper, env=edit_env)
+            assert res_edit.returncode == 0 and not edit_result.exists(), (res_edit.stdout, res_edit.stderr)
+            cfg_c = config('Account C')
+            assert cfg_c['timezone'] == 'Asia/Tokyo' and cfg_c['lang'] == 'zh-CN', cfg_c
+            # [E] 与启动用同一套内核名单：内核不认识的时区 / 语言不保存
+            before_c = (root / 'profiles/Account C/fingerprint.json').read_bytes()
+            for answers, message in ((['E', '3', 'America/NewYork', '', ''], '时区「America/NewYork」内核不认识'),
+                                     (['E', '3', 'asia/tokyo2', '', ''], '内核不认识'),
+                                     (['E', '3', '', 'zz-ZZ', ''], '语言「zz-ZZ」内核没有对应语言包')):
+                edit_answers.write_text(json.dumps(answers), encoding='utf-8')
+                res_bad = powershell(wrapper, env=edit_env)
+                text = (res_bad.stdout + res_bad.stderr).decode('oem', errors='replace')
+                assert res_bad.returncode != 0 and message in text and not edit_result.exists(), text
+                assert (root / 'profiles/Account C/fingerprint.json').read_bytes() == before_c, answers
+            print('PASS: interactive [E] edit updates timezone and language cleanly without launching; unknown kernel timezones / languages are refused there too')
+
+            # [E] with a new random seed regenerates the stored CPU / text parameters of Account D exactly.
+            before_d = config('Account D')
+            used = used_text(root, True, 'Account D')
+            edit_answers.write_text(json.dumps(['E', '4', '', '', 'R']), encoding='utf-8')
+            res_seed = powershell(wrapper, env=edit_env)
+            assert res_seed.returncode == 0 and not edit_result.exists(), (res_seed.stdout, res_seed.stderr)
+            after_d = config('Account D')
+            assert after_d['seed'] != before_d['seed'] and after_d['timezone'] == before_d['timezone']
+            assert (after_d['textContrast'], after_d['textGamma']) == new_text(after_d['seed'], used), after_d
+            assert after_d['hardwareConcurrency'] == new_cpu(after_d['seed']), after_d
+            print('PASS: [E] seed reset regenerates stored identity fields exactly, avoiding every other environment')
+
+            # -Seed on an existing new-style environment regenerates the stored fields too.
+            used = used_text(root, True, 'Account C')
+            args_seed, _ = run([], 'Account C', name='Account C', seed=987654321)
+            after_c = config('Account C')
+            assert after_c['seed'] == 987654321 and after_c['lang'] == cfg_c['lang']
+            assert (after_c['textContrast'], after_c['textGamma']) == new_text(987654321, used), after_c
+            assert after_c['hardwareConcurrency'] == new_cpu(987654321)
+            # -Seed on a macos environment drops the stored Windows CPU value instead of redrawing it.
+            run([], 'Shop.', name='Shop.', seed=4242)
+            mac = root / 'profiles/Mac Seed'
+            mac.mkdir()
+            (mac / 'fingerprint.json').write_text(json.dumps(dict(
+                seed=777, platform='macos', brand='Chrome', timezone='UTC', lang='en-US', hardwareConcurrency=24,
+                textContrast=0.5, textGamma=1.4)), encoding='utf-8')
+            run([], 'Mac Seed', name='Mac Seed', seed=778)
+            assert 'hardwareConcurrency' not in config('Mac Seed')
+            # A corrupt configuration elsewhere neither blocks nor leaves half-created environments.
+            broken = root / 'profiles/Broken'
+            broken.mkdir()
+            (broken / 'fingerprint.json').write_text('{"seed": 1,}', encoding='utf-8')
+            run([], 'Fresh', name='Fresh')
+            check_new('Fresh')
+            shutil.rmtree(broken)
+            shutil.rmtree(root / 'profiles/Fresh')
+            shutil.rmtree(mac)
+            # An empty (or null / [] / 0) fingerprint.json is not a new environment: refuse instead of writing a new identity
+            # over it and starting the old cookies with it.
+            empty = root / 'profiles/Empty'
+            empty.mkdir()
+            for content in (b'', b'null', b'[]', b'0'):
+                (empty / 'fingerprint.json').write_bytes(content)
+                run([], 'Empty', name='Empty', success=False)
+                assert 'JSON 对象' in outputs[-1], outputs[-1]
+                assert (empty / 'fingerprint.json').read_bytes() == content, 'a config that is not an object was overwritten'
+                assert not (empty / 'data').exists()
+            shutil.rmtree(empty)
+            print('PASS: -Seed regenerates stored identity fields exactly (macos drops its CPU value); corrupt or non-numeric configs elsewhere do not block launches; an empty or non-object config is refused, not overwritten')
+            return
         make_engine(root, 'chromium-privacy-150')
-        first_a = run(['1'], 'Account A')
-        assert run([], 'Account A', name='Account A') == first_a, 'natural-mode identity is not stable'
-        for name in ('Account B', 'Account C', 'Account E', 'Account F', 'Account G', 'Account H'):
-            run([], name, name=name)
-        run([], 'Twin 1', name='Twin 1')
-        assert '文字渲染参数相同' in outputs[-1] and 'Twin 2' in outputs[-1], outputs[-1]
-        run([], 'Account A', name='Account A')
-        assert '文字渲染参数相同' not in outputs[-1], outputs[-1]
-        # A new environment whose first candidate is taken skips to the next free pair.
-        used = used_text(root, True, 'Dedup')
-        total = len(CONTRAST) * len(GAMMA)
-        dedup_seed = next(s for s in range(1, 200000) if (
-            CONTRAST[(seed_hash(s, 'textParams') % total) % len(CONTRAST)],
-            GAMMA[(seed_hash(s, 'textParams') % total) // len(CONTRAST)]) in used)
-        run([], 'Dedup', name='Dedup', seed=dedup_seed)
-        check_new('Dedup')
-        # A profile name ending in '.' is the same directory; it is not its own twin.
-        run([], 'Shop.', name='Shop.')
-        run([], 'Shop.', name='Shop.')
-        assert '文字渲染参数相同' not in outputs[-1], outputs[-1]
-        print('PASS: privacy engine natural mode (exact derived text/CPU/memory, stable, noise and macos rules, twin warning, dedup, no self-twin)')
-        before = (root / 'profiles/Account A/data/Default/Preferences').read_bytes()
-        run([], 'Account A', name='Account A', running=True, success=False)
-        assert (root / 'profiles/Account A/data/Default/Preferences').read_bytes() == before
-        manifest = root / 'extensions/claude-privacy/manifest.json'
-        content = manifest.read_bytes()
-        manifest.unlink()
-        run([], 'Account A', name='Account A', success=False)
-        manifest.write_bytes(content)
-        print('PASS: original-engine running profile and missing protection refuse launch without changing live preferences')
-
-        # Test interactive [E] edit flow on Account C (without touching Account A/B)
-        edit_answers = root / 'edit_answers.json'
-        edit_answers.write_text(json.dumps(['E', '3', '3', 'zh-CN', '']), encoding='utf-8')
-        edit_result = root / 'edit_result.json'
-        edit_env = os.environ | {'TEST_ROOT': str(root), 'TEST_RESULT': str(edit_result),
-                                 'TEST_ANSWERS': str(edit_answers), 'TEST_NAME': '', 'TEST_RUNNING': '0'}
-        res_edit = powershell(wrapper, env=edit_env)
-        assert res_edit.returncode == 0 and not edit_result.exists(), (res_edit.stdout, res_edit.stderr)
-        cfg_c = config('Account C')
-        assert cfg_c['timezone'] == 'Asia/Tokyo' and cfg_c['lang'] == 'zh-CN', cfg_c
-        # [E] 与启动用同一套内核名单：内核不认识的时区 / 语言不保存
-        before_c = (root / 'profiles/Account C/fingerprint.json').read_bytes()
-        for answers, message in ((['E', '3', 'America/NewYork', '', ''], '时区「America/NewYork」内核不认识'),
-                                 (['E', '3', 'asia/tokyo2', '', ''], '内核不认识'),
-                                 (['E', '3', '', 'zz-ZZ', ''], '语言「zz-ZZ」内核没有对应语言包')):
-            edit_answers.write_text(json.dumps(answers), encoding='utf-8')
-            res_bad = powershell(wrapper, env=edit_env)
-            text = (res_bad.stdout + res_bad.stderr).decode('oem', errors='replace')
-            assert res_bad.returncode != 0 and message in text and not edit_result.exists(), text
-            assert (root / 'profiles/Account C/fingerprint.json').read_bytes() == before_c, answers
-        print('PASS: interactive [E] edit updates timezone and language cleanly without launching; unknown kernel timezones / languages are refused there too')
-
-        # [E] with a new random seed regenerates the stored CPU / text parameters of Account D exactly.
-        before_d = config('Account D')
-        used = used_text(root, True, 'Account D')
-        edit_answers.write_text(json.dumps(['E', '4', '', '', 'R']), encoding='utf-8')
-        res_seed = powershell(wrapper, env=edit_env)
-        assert res_seed.returncode == 0 and not edit_result.exists(), (res_seed.stdout, res_seed.stderr)
-        after_d = config('Account D')
-        assert after_d['seed'] != before_d['seed'] and after_d['timezone'] == before_d['timezone']
-        assert (after_d['textContrast'], after_d['textGamma']) == new_text(after_d['seed'], used), after_d
-        assert after_d['hardwareConcurrency'] == new_cpu(after_d['seed']), after_d
-        print('PASS: [E] seed reset regenerates stored identity fields exactly, avoiding every other environment')
-
-        # -Seed on an existing new-style environment regenerates the stored fields too.
-        used = used_text(root, True, 'Account C')
-        args_seed, _ = run([], 'Account C', name='Account C', seed=987654321)
-        after_c = config('Account C')
-        assert after_c['seed'] == 987654321 and after_c['lang'] == cfg_c['lang']
-        assert (after_c['textContrast'], after_c['textGamma']) == new_text(987654321, used), after_c
-        assert after_c['hardwareConcurrency'] == new_cpu(987654321)
-        # -Seed on a macos environment drops the stored Windows CPU value instead of redrawing it.
-        run([], 'Shop.', name='Shop.', seed=4242)
-        mac = root / 'profiles/Mac Seed'
-        mac.mkdir()
-        (mac / 'fingerprint.json').write_text(json.dumps(dict(
-            seed=777, platform='macos', brand='Chrome', timezone='UTC', lang='en-US', hardwareConcurrency=24,
-            textContrast=0.5, textGamma=1.4)), encoding='utf-8')
-        run([], 'Mac Seed', name='Mac Seed', seed=778)
-        assert 'hardwareConcurrency' not in config('Mac Seed')
-        # A corrupt configuration elsewhere neither blocks nor leaves half-created environments.
-        broken = root / 'profiles/Broken'
-        broken.mkdir()
-        (broken / 'fingerprint.json').write_text('{"seed": 1,}', encoding='utf-8')
-        run([], 'Fresh', name='Fresh')
-        check_new('Fresh')
-        shutil.rmtree(broken)
-        shutil.rmtree(root / 'profiles/Fresh')
-        shutil.rmtree(mac)
-        # An empty (or null / [] / 0) fingerprint.json is not a new environment: refuse instead of writing a new identity
-        # over it and starting the old cookies with it.
-        empty = root / 'profiles/Empty'
-        empty.mkdir()
-        for content in (b'', b'null', b'[]', b'0'):
-            (empty / 'fingerprint.json').write_bytes(content)
-            run([], 'Empty', name='Empty', success=False)
-            assert 'JSON 对象' in outputs[-1], outputs[-1]
-            assert (empty / 'fingerprint.json').read_bytes() == content, 'a config that is not an object was overwritten'
-            assert not (empty / 'data').exists()
-        shutil.rmtree(empty)
-        print('PASS: -Seed regenerates stored identity fields exactly (macos drops its CPU value); corrupt or non-numeric configs elsewhere do not block launches; an empty or non-object config is refused, not overwritten')
+        if part == 'install':
+            # The actual installer, testing both -NoShortcut and Unicode shortcut path (without touching real Desktop).
+            # data\ (time zones, GPU profiles), check\ (offline check page) and ui\ must come from install.ps1 itself:
+            # remove the copies the earlier steps used, so the first run has to install them.
+            installed = ['fp.ps1', 'fp-ui.ps1', 'fp-engine.ps1',
+                         'data/timezones.txt', 'data/gpu_profiles_150.json', 'data/engine_privacy_150.json',
+                         'check/index.html', 'check/check.js', 'check/check.css',
+                         'ui/index.html', 'ui/img/logo.svg', 'ui/img/icon.png', 'ui/css/tokens.css', 'ui/css/app.css', 'ui/js/theme-boot.js',
+                         'ui/js/icons.js', 'ui/js/rules.js', 'ui/js/api.js', 'ui/js/util.js', 'ui/js/proxy.js', 'ui/js/app.js', 'ui/js/editor.js',
+                         'ui/js/pages.js', 'ui/js/main.js', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt']
+            listed = [line.strip() for line in (SOURCE / 'packaging/app-files.txt').read_text('utf-8').splitlines()
+                      if line.strip() and not line.startswith('#')]
+            assert listed == installed, sorted(set(listed) ^ set(installed))
+            for folder in ('data', 'check', 'ui'):
+                shutil.rmtree(root / folder, ignore_errors=True)
+            # The extension of 1.0 (blocked some claude.ai requests) is retired: an upgrade removes it, but not other files next to it
+            retired = root / 'extensions/claude-privacy'
+            (retired / '_metadata/generated_indexed_rulesets').mkdir(parents=True)
+            for rel in ('manifest.json', 'rules.json', '_metadata/generated_indexed_rulesets/_ruleset1'):
+                (retired / rel).write_text('{}', encoding='utf-8')
+            (root / 'extensions/mine').mkdir()
+            (root / 'extensions/mine/keep.txt').write_text('keep', encoding='utf-8')
+            profile_files = {p: p.read_bytes() for p in (root / 'profiles').rglob('*') if p.is_file()}
+            engine = (root / 'chromium/chrome.exe').read_bytes()
+            tmp_lnk = root / '指纹浏览器.lnk'
+            for idx in range(2):
+                extra_args = ['-ShortcutPath', str(tmp_lnk)] if idx == 0 else ['-NoShortcut']
+                result = powershell(SOURCE / 'install.ps1', '-InstallDir', str(root), *extra_args)
+                assert result.returncode == 0, (result.stdout, result.stderr)
+                for file, data in profile_files.items():
+                    assert file.read_bytes() == data, f'Installer changed {file.name}'
+                assert (root / 'chromium/chrome.exe').read_bytes() == engine
+                for file in installed:
+                    assert (root / file).is_file() and (root / file).read_bytes() == (SOURCE / file).read_bytes(), file
+                assert not (root / 'ui/js/mock-api.js').exists(), 'the preview-only mock data layer was installed'
+                # The proxy relay is compiled on this computer; one that is in use is moved aside, and removed by the next install
+                relay = root / 'FingerprintProxy.exe'
+                assert subprocess.run([str(relay)], timeout=30, creationflags=subprocess.CREATE_NO_WINDOW).returncode == 2, 'the relay was not built'
+                if idx == 0:
+                    held = subprocess.Popen([str(relay)], creationflags=subprocess.CREATE_NO_WINDOW | 0x4)  # CREATE_SUSPENDED: exists, does nothing
+                    first = relay.read_bytes()
+                else:
+                    aside = list(root.glob('FingerprintProxy.old-*.exe'))
+                    assert held.poll() is None and len(aside) == 1 and aside[0].read_bytes() == first, aside
+                    held.kill()
+                    held.wait(10)
+                assert not retired.exists() and (root / 'extensions/mine/keep.txt').is_file(), 'the retired extension, and only it, is removed'
+                # Everything the interface loads is installed (mock-api.js is replaced by api.js when the service sends the page)
+                refs = [r for r in re.findall(r'(?:src|href)="([^"]+)"', (root / 'ui/index.html').read_text('utf-8')) if r != 'js/mock-api.js']
+                assert len(refs) == 13 and all((root / 'ui' / ref).is_file() for ref in refs), refs
+                # The check page only loads files next to it and ../ui/css/tokens.css, all of which are installed.
+                page = (root / 'check/index.html').read_text('utf-8')
+                refs = [r for r in re.findall(r'(?:src|href)="([^"]+)"', page) if not r.startswith('data:')]
+                assert len(refs) == 3 and all((root / 'check' / ref).resolve().is_file() for ref in refs), refs
+            assert tmp_lnk.is_file() and tmp_lnk.stat().st_size > 0, 'Unicode shortcut was not created'
+            result = powershell(SOURCE / 'install.ps1', '-InstallDir', str(root), '-NoShortcut')
+            assert result.returncode == 0 and not list(root.glob('FingerprintProxy.old-*.exe')) and relay.is_file(), (result.stdout, result.stderr)
+            # The new one cannot be put in place (disk full, a virus scanner; here: a folder is in the way): the old one stays
+            relay.write_bytes(relay.read_bytes() + b'old')
+            before = relay.read_bytes()
+            (root / 'FingerprintProxy.exe.new').mkdir()
+            result = powershell(SOURCE / 'install.ps1', '-InstallDir', str(root), '-NoShortcut')
+            assert result.returncode == 0 and relay.read_bytes() == before and '还是原来的' in result.stdout.decode('oem', errors='replace'), (result.stdout, result.stderr)
+            assert [p.name for p in root.glob('FingerprintProxy*')] == ['FingerprintProxy.exe'], list(root.glob('FingerprintProxy*'))
+            relay.unlink()
+            (root / 'FingerprintProxy.exe.new').mkdir()
+            result = powershell(SOURCE / 'install.ps1', '-InstallDir', str(root), '-NoShortcut')
+            assert result.returncode == 0 and not relay.exists() and '没有装上代理转发程序' in result.stdout.decode('oem', errors='replace'), (result.stdout, result.stderr)
+            print('PASS: install, reinstall (also with the proxy relay in use), and Unicode shortcut creation preserve all profile files and browser binary; '
+                  'data\\, check\\ and ui\\ files are installed (check page references resolve)')
+            return
 
         # Launch arguments: Start-Process joins them on spaces without quoting, so brand / platform / -Url must not
         # be able to add switches, whether they come from the command line or from an edited fingerprint.json.
@@ -791,24 +876,28 @@ def main():
         def inject_config(**changes):
             (inject / 'fingerprint.json').write_text(json.dumps({**good, **changes}), encoding='utf-8')
             return (inject / 'fingerprint.json').read_bytes()
-        zone = '时区或语言无效'
-        for bad, message in ((dict(brand='Chrome --remote-debugging-port=9222'), 'brand 无效'),
-                             (dict(brand='Chrome"'), 'brand 无效'), (dict(brand='Chrome\n'), 'brand 无效'),
-                             (dict(brand='C' * 33), 'brand 无效'), (dict(brand=['Chrome', '--no-sandbox']), 'brand 无效'),
-                             (dict(brand=True), 'brand 无效'), (dict(platform='windows --no-sandbox'), 'platform 无效'),
-                             (dict(platform='android'), 'platform 无效'), (dict(platform='windows\n'), 'platform 无效'),
-                             (dict(platform=['windows']), 'platform 无效'),
-                             (dict(lang=['en-US', '--disable-extensions']), zone), (dict(lang=5), zone),
-                             (dict(timezone=['UTC', '--no-sandbox']), zone), (dict(timezone='UTC\n'), zone),
-                             (dict(seed='12345 '), 'seed 不是正整数'), (dict(seed='5\u0000'), 'seed 不是正整数'),
-                             (dict(seed='+5'), 'seed 不是正整数'), (dict(seed=[5]), 'seed 不是正整数')):
-            # Also with a command-line override of another field, which saves the config on a successful launch.
-            for params in (None, dict(Lang='en-US') if 'lang' not in bad else dict(Brand='Edge')):
-                before = inject_config(**bad)
-                run([], 'Inject', name='Inject', params=params, success=False)
-                assert message in outputs[-1], (bad, params, outputs[-1])
-                assert (inject / 'fingerprint.json').read_bytes() == before, ('a refused launch rewrote the config', bad)
-                assert not (inject / 'data/Default/Preferences').exists(), ('a refused launch wrote Preferences', bad)
+        if part.startswith('config'):
+            zone = '时区或语言无效'
+            refused = ((dict(brand='Chrome --remote-debugging-port=9222'), 'brand 无效'),
+                                 (dict(brand='Chrome"'), 'brand 无效'), (dict(brand='Chrome\n'), 'brand 无效'),
+                                 (dict(brand='C' * 33), 'brand 无效'), (dict(brand=['Chrome', '--no-sandbox']), 'brand 无效'),
+                                 (dict(brand=True), 'brand 无效'), (dict(platform='windows --no-sandbox'), 'platform 无效'),
+                                 (dict(platform='android'), 'platform 无效'), (dict(platform='windows\n'), 'platform 无效'),
+                                 (dict(platform=['windows']), 'platform 无效'),
+                                 (dict(lang=['en-US', '--disable-extensions']), zone), (dict(lang=5), zone),
+                                 (dict(timezone=['UTC', '--no-sandbox']), zone), (dict(timezone='UTC\n'), zone),
+                                 (dict(seed='12345 '), 'seed 不是正整数'), (dict(seed='5\u0000'), 'seed 不是正整数'),
+                                 (dict(seed='+5'), 'seed 不是正整数'), (dict(seed=[5]), 'seed 不是正整数'))
+            for bad, message in refused[part == 'config 2'::2]:
+                # Also with a command-line override of another field, which saves the config on a successful launch.
+                for params in (None, dict(Lang='en-US') if 'lang' not in bad else dict(Brand='Edge')):
+                    before = inject_config(**bad)
+                    run([], 'Inject', name='Inject', params=params, success=False)
+                    assert message in outputs[-1], (bad, params, outputs[-1])
+                    assert (inject / 'fingerprint.json').read_bytes() == before, ('a refused launch rewrote the config', bad)
+                    assert not (inject / 'data/Default/Preferences').exists(), ('a refused launch wrote Preferences', bad)
+            print(f'PASS: bad brand / platform / timezone / lang / seed values in fingerprint.json cannot add switches; they refuse the launch without rewriting the config ({part})')
+            return
         stored = inject_config()
         # 命令行 -Brand 只接受 none、Chrome、Edge（区分大小写）
         for params in (dict(Brand='Chrome --remote-debugging-port=9222'), dict(Brand='Chrome"x'), dict(Brand='C' * 33),
@@ -831,46 +920,7 @@ def main():
         assert config('Inject')['platform'] == 'linux' and config('Inject')['brand'] == 'Edge'
         args, _ = run([], 'Inject', name='Inject', params=dict(Brand='none'))
         assert not any(a.startswith('--fingerprint-brand') for a in args), args
-        shutil.rmtree(inject)
-        print('PASS: brand / platform / -Url from the command line or fingerprint.json cannot add switches; -Brand only takes none / Chrome / Edge; bad values refuse the launch without rewriting the config')
-
-        # The actual installer, testing both -NoShortcut and Unicode shortcut path (without touching real Desktop).
-        # data\ (time zones, GPU profiles), check\ (offline check page) and ui\ must come from install.ps1 itself:
-        # remove the copies the earlier steps used, so the first run has to install them.
-        installed = ['fp.ps1', 'fp-ui.ps1', 'fp-engine.ps1', 'extensions/claude-privacy/manifest.json', 'extensions/claude-privacy/rules.json',
-                     'data/timezones.txt', 'data/gpu_profiles_150.json', 'data/engine_privacy_150.json',
-                     'check/index.html', 'check/check.js', 'check/check.css',
-                     'ui/index.html', 'ui/img/logo.svg', 'ui/img/icon.png', 'ui/css/tokens.css', 'ui/css/app.css', 'ui/js/theme-boot.js',
-                     'ui/js/icons.js', 'ui/js/rules.js', 'ui/js/api.js', 'ui/js/util.js', 'ui/js/app.js', 'ui/js/editor.js',
-                     'ui/js/pages.js', 'ui/js/main.js', 'LICENSE.txt', 'THIRD-PARTY-NOTICES.txt']
-        listed = [line.strip() for line in (SOURCE / 'packaging/app-files.txt').read_text('utf-8').splitlines()
-                  if line.strip() and not line.startswith('#')]
-        assert listed == installed, sorted(set(listed) ^ set(installed))
-        for folder in ('data', 'check', 'ui'):
-            shutil.rmtree(root / folder, ignore_errors=True)
-        profile_files = {p: p.read_bytes() for p in (root / 'profiles').rglob('*') if p.is_file()}
-        engine = (root / 'chromium/chrome.exe').read_bytes()
-        tmp_lnk = root / '指纹浏览器.lnk'
-        for idx in range(2):
-            extra_args = ['-ShortcutPath', str(tmp_lnk)] if idx == 0 else ['-NoShortcut']
-            result = powershell(SOURCE / 'install.ps1', '-InstallDir', str(root), *extra_args)
-            assert result.returncode == 0, (result.stdout, result.stderr)
-            for file, data in profile_files.items():
-                assert file.read_bytes() == data, f'Installer changed {file.name}'
-            assert (root / 'chromium/chrome.exe').read_bytes() == engine
-            for file in installed:
-                assert (root / file).is_file() and (root / file).read_bytes() == (SOURCE / file).read_bytes(), file
-            assert not (root / 'ui/js/mock-api.js').exists(), 'the preview-only mock data layer was installed'
-            # Everything the interface loads is installed (mock-api.js is replaced by api.js when the service sends the page)
-            refs = [r for r in re.findall(r'(?:src|href)="([^"]+)"', (root / 'ui/index.html').read_text('utf-8')) if r != 'js/mock-api.js']
-            assert len(refs) == 12 and all((root / 'ui' / ref).is_file() for ref in refs), refs
-            # The check page only loads files next to it and ../ui/css/tokens.css, all of which are installed.
-            page = (root / 'check/index.html').read_text('utf-8')
-            refs = [r for r in re.findall(r'(?:src|href)="([^"]+)"', page) if not r.startswith('data:')]
-            assert len(refs) == 3 and all((root / 'check' / ref).resolve().is_file() for ref in refs), refs
-        assert tmp_lnk.is_file() and tmp_lnk.stat().st_size > 0, 'Unicode shortcut was not created'
-        print('PASS: install, reinstall, and Unicode shortcut creation preserve all profile files and browser binary; '
-              'data\\, check\\ and ui\\ files are installed (check page references resolve)')
+        print('PASS: brand / platform / -Url from the command line cannot add switches; -Brand only takes none / Chrome / Edge; platform names are case-insensitive')
 
 
 # ---------- 新字段（契约第 3、4 节） ----------
@@ -919,11 +969,17 @@ def data_files_check():
     return zones
 
 
+def load_builder():
+    if str(SOURCE / 'tools') not in sys.path:
+        sys.path.insert(0, str(SOURCE / 'tools'))
+    import repair_canvas
+    return repair_canvas
+
+
 def builder_check():
     """tools/repair_canvas.py：在 <目标>.partial-<pid> 里写好 chrome.dll 和 fp-engine.json、回读核对后才改名（目标目录一出现就带着清单）；
     失败不留目标目录；以前中断留下的 <目标>.partial-* 只提示、不删除。"""
-    sys.path.insert(0, str(SOURCE / 'tools'))
-    import repair_canvas
+    repair_canvas = load_builder()
     assert repair_canvas.recipe_name(True, True, True, True, True) == 'privacy'
     assert repair_canvas.recipe_name(True, False, False, False, False) == 'canvas-font'
     assert repair_canvas.recipe_name(False, False, False, True, False) == 'canvas'
@@ -1039,10 +1095,10 @@ def builder_check():
     print('PASS: tools/repair_canvas.py writes chrome.dll and fp-engine.json in <target>.partial-<pid>, verifies the read-back, '
           'then renames (the target never exists without its manifest); failures leave no target and no partial directory; '
           'leftover partial directories of the same target are reported and kept')
-    return repair_canvas
 
 
-def new_fields_check(repair_canvas):
+def new_fields_check():
+    repair_canvas = load_builder()
     with tempfile.TemporaryDirectory(prefix='fp-fields-test-') as directory:
         root = Path(directory).resolve()
         for engine in ENGINES:
@@ -1050,7 +1106,6 @@ def new_fields_check(repair_canvas):
             locales = [x for x in LOCALES if x not in ('ja', 'zh-TW', 'ko')] if engine == 'chromium' else LOCALES + ['sw-KE', 'sr-Latn']
             make_engine(root, engine, locales)
         shutil.copy2(SOURCE / 'fp.ps1', root / 'fp.ps1')
-        shutil.copytree(SOURCE / 'extensions', root / 'extensions')
         shutil.copytree(SOURCE / 'data', root / 'data')
         install_wrapper(root)
         (root / 'profiles').mkdir()
@@ -1140,7 +1195,7 @@ def new_fields_check(repair_canvas):
         # FP-02 本机代理：预检端口，失效即断网；不出系统代理 / TUN 提醒
         socks, http = f'socks5://127.0.0.1:{port}', f'http://127.0.0.1:{port}'
         other = f'"{privacy_dir / "chrome.exe"}" --fingerprint=1 --user-data-dir="{root / "profiles/Other/data"}" ' \
-                f'--proxy-server={socks} --load-extension="{root / "extensions/claude-privacy"}"'
+                f'--proxy-server={socks} --lang=en-US'
         outside = f'"C:\\x\\chrome.exe" --user-data-dir="{root / "elsewhere/Other/data"}" --proxy-server={socks}'
         third = f'"{privacy_dir / "chrome.exe"}" --user-data-dir="{root / "profiles/Third/data"}" --proxy-server=socks5://127.0.0.1:{closed}'
         renderer = f'"{privacy_dir / "chrome.exe"}" --type=renderer --user-data-dir="{root / "profiles/Other/data"}" --proxy-server={socks}'
@@ -1151,7 +1206,7 @@ def new_fields_check(repair_canvas):
         good('lp-shared', cfg_of(localProxy=socks), procs=[other, outside, third, renderer])
         # 共用出口按 127.0.0.1:端口 比较，不分 http / socks5（混合端口两种都收）；端口要整段相同
         other_http = f'"{privacy_dir / "chrome.exe"}" --fingerprint=2 --user-data-dir="{root / "profiles/Other2/data"}" ' \
-                     f'--proxy-server={http} --load-extension="{root / "extensions/claude-privacy"}"'
+                     f'--proxy-server={http} --lang=en-US'
         longer = f'"{privacy_dir / "chrome.exe"}" --user-data-dir="{root / "profiles/Longer/data"}" --proxy-server=socks5://127.0.0.1:{port}0'
         good('lp-shared-scheme', cfg_of(localProxy=socks), procs=[other_http, longer])
         good('lp-require', cfg_of(localProxy=socks, requireProxy=True), net=net())
@@ -1440,7 +1495,7 @@ def new_fields_check(repair_canvas):
         for cid in ('lp-socks', 'lp-http-url', 'lp-shared', 'lp-shared-scheme', 'lp-require'):
             args = launched[cid][0]
             assert len([a for a in args if a.startswith('--proxy')]) == 1 and not any('bypass' in a for a in args), (cid, args)
-            assert args[args.index(next(a for a in args if a.startswith('--load-extension='))) - 1].startswith('--proxy-server='), args
+            assert (args[:args.index('--')] if '--' in args else args)[-1].startswith('--proxy-server='), args
             assert not any('系统代理' in w or 'TUN' in w for w in warnings(cid)), (cid, warnings(cid))
         assert launched['lp-http-url'][0][-3:] == ['--', 'https://claude.ai/', 'https://example.invalid/?a=b']
         assert [w for w in warnings('lp-shared') if '共用出口' in w] == ['与正在运行的「Other」共用出口'], warnings('lp-shared')
@@ -1455,7 +1510,7 @@ def new_fields_check(repair_canvas):
         for i in range(6):
             assert not any('上次用' in w for w in warnings(f'st-bad {i}')), warnings(f'st-bad {i}')
         print('PASS: gpu token per engine, brand-version only for Chrome right after --fingerprint-brand, brand / CPU warnings, '
-              'proxy-server before --load-extension without bypass list or system-proxy warnings, shared-exit warning, '
+              'proxy-server as the last switch without bypass list or system-proxy warnings, shared-exit warning, '
               'engine-change warning, unreadable state.json ignored')
 
         # 新环境默认值
@@ -1747,6 +1802,171 @@ def new_fields_check(repair_canvas):
               'unreadable manifest')
 
 
+# ---------- 自己的代理（remoteProxy） ----------
+RELAY_OK = dict(ok='1', port='54321', via='', warn='', detail='')
+SECRET = 'dpapi:' + 'QUJD' * 20
+REMOTE = dict(remoteProxy='http://gate.example.com:8000', remoteProxyUser='user-cc-us', remoteProxyPassword=SECRET)
+
+
+def own_proxy_check():
+    """remoteProxy：先启动转发程序，它登录成功才打开浏览器，--proxy-server 是它的端口；不成功、配置不对都不打开。"""
+    with tempfile.TemporaryDirectory(prefix='fp-own-proxy-test-') as directory:
+        root = Path(directory).resolve()
+        make_engine(root, 'chromium-privacy-150')
+        shutil.copy2(SOURCE / 'fp.ps1', root / 'fp.ps1')
+        shutil.copytree(SOURCE / 'data', root / 'data')
+        install_wrapper(root)
+        (root / 'profiles').mkdir()
+        engine_dir = root / 'chromium-privacy-150'
+        plain = {k: v for k, v in REMOTE.items() if k == 'remoteProxy'}
+
+        def running(name):
+            return f'"{engine_dir / "chrome.exe"}" --fingerprint=1 --user-data-dir="{root / "profiles" / name / "data"}" --proxy-server=socks5://127.0.0.1:50001'
+        cases, ok, bad = [], {}, {}
+
+        def good(cid, cfg, *, relay=RELAY_OK, urls=(), **kw):
+            cases.append(case(cid, config=cfg, params={'Url': list(urls)} if urls else None, relay=relay, **kw))
+            ok[cid] = (cfg, list(urls))
+
+        def refuse(cid, cfg, code, *needles, relay=RELAY_OK, started=False, **kw):
+            cases.append(case(cid, config=cfg, relay=relay, **kw))
+            bad[cid] = (code, needles, started)
+        # 其他环境：A 用同一个代理同一个账号，B 同一个地址、账号不同（网站看到的出口不同），C 没有代理
+        for name, seed, extra in (('Own A', 501, REMOTE), ('Own B', 502, REMOTE | {'remoteProxyUser': 'user-cc-jp'}), ('Own C', 503, {}),
+                                  ('Own D', 504, REMOTE | {'remoteProxy': 'HTTP://GATE.example.com:8000'})):
+            cases.append(case(f'make {name}', op='eval', name=name, code='1',
+                              config=dict(seed=seed, platform='windows', brand='Chrome', timezone='UTC', lang='en-US', **extra)))
+        no_net, sys_net = net(), net(system=True)
+        good('own', cfg_of(**REMOTE), net=no_net)
+        good('own-url', cfg_of(**REMOTE), net=no_net, urls=['https://example.invalid/?a=b'])
+        good('own-open', cfg_of(**plain), net=no_net)
+        good('own-empty-login', cfg_of(**plain, remoteProxyUser='', remoteProxyPassword=''), net=no_net)
+        good('own-null-login', cfg_of(**plain, remoteProxyUser=None, remoteProxyPassword=None), net=no_net)
+        good('own-user-only', cfg_of(**plain, remoteProxyUser='token-123'), net=no_net)
+        good('own-local-empty', cfg_of(**REMOTE, localProxy='', requireProxy=True), net=no_net)
+        for i, url in enumerate(('socks5://1.2.3.4:1080', 'https://proxy.example:443', 'socks5://[2001:db8::1]:1080', 'http://a_b.example-1.com:1',
+                                 'http://localhost:65535', 'http://127.0.0.1:9')):
+            good(f'own-form {i}', cfg_of(remoteProxy=url), net=no_net)
+        good('own-front', cfg_of(**REMOTE), net=sys_net)
+        good('own-shared', cfg_of(**REMOTE), net=no_net, procs=[running(n) for n in ('Own A', 'Own B', 'Own C')])
+        good('own-warn', cfg_of(**REMOTE), net=no_net, relay=RELAY_OK | {'warn': 'TARGET', 'detail': 'HTTP 503'})
+        # 清掉以后与没有这几个字段时一样
+        good('own-off', cfg_of(remoteProxy='', remoteProxyUser='left', remoteProxyPassword=SECRET))
+        secret_url = 'http://alice:S3CRET@gate.example.com:8000'
+        for i, value in enumerate((secret_url, 'http://gate.example.com', 'http://gate.example.com:0', 'http://gate.example.com:65536', 'http://gate.example.com:08000',
+                                   'gate.example.com:8000', 'socks4://1.2.3.4:1080', 'socks5h://1.2.3.4:1080', 'HTTP://gate.example.com:8000', 'http://gate.example.com:8000/',
+                                   ' http://gate.example.com:8000', 'http://gate.example.com:8000 --x', 'http://-a.com:80', 'http://a..b:80', 'http://1.2.3:80',
+                                   'http://1.2.3.256:80', 'http://[::1]:x', 'http://[1.2.3.4]:80', 'http://[::g]:80', 'http://网站.com:80', 'http://' + 'x' * 64 + '.com:80',
+                                   8000, True, ['http://1.2.3.4:80'], {'server': 'x'})):
+            refuse(f'own-bad {i}', cfg_of(remoteProxy=value), 'INVALID_CONFIG', 'remoteProxy 无效')
+        for i, value in enumerate(('a:b', 'a\nb', 'x' * 256, '甲' * 86, 5, ['a'])):
+            refuse(f'own-user-bad {i}', cfg_of(**{**REMOTE, 'remoteProxyUser': value}), 'INVALID_CONFIG', 'remoteProxyUser 无效')
+        for i, value in enumerate(('hunter2', 'dpapi:', 'dpapi:not base64!', SECRET + ' ', 5, 'dpapi:' + 'A' * 5000)):
+            refuse(f'own-secret-bad {i}', cfg_of(**{**REMOTE, 'remoteProxyPassword': value}), 'INVALID_CONFIG', 'remoteProxyPassword 无效')
+        refuse('own-secret-only', cfg_of(**plain, remoteProxyPassword=SECRET), 'INVALID_CONFIG', '有代理密码但没有账号')
+        refuse('own-both', cfg_of(**REMOTE, localProxy='http://127.0.0.1:7890'), 'INVALID_CONFIG', '同时有 remoteProxy 和 localProxy')
+        # 转发程序没登录上：说明原因，不打开
+        tail = '。没有打开：失效即断网，不会改走系统代理'
+        at = 'gate.example.com:8000'
+        messages = {
+            ('DNS', ''): '找不到代理服务器 gate.example.com：域名解析不到，请检查地址',
+            ('CONNECT', 'ConnectionRefused'): f'连不上代理 {at}：对方拒绝了连接，或网络不通，请检查地址和端口',
+            ('TIMEOUT', ''): f'连不上代理 {at}：一直没有回应，请检查地址和端口，以及现在的网络能不能连到它',
+            ('SILENT', ''): f'代理 {at} 连上了，但一直没有回应：类型可能选错了，或代理服务有问题',
+            ('CLOSED', ''): f'代理 {at} 连上后马上断开了：端口或类型可能不对，或它只放行白名单里的 IP',
+            ('PROTOCOL', ''): f'{at} 的回应不像 HTTP 代理：请检查端口、代理类型和账号的写法',
+            ('PROTOCOL', 'HTTP 400'): f'{at} 的回应不像 HTTP 代理（HTTP 400）：请检查端口、代理类型和账号的写法',
+            ('TYPE', 'socks5'): f'{at} 是 SOCKS5 代理，不是 HTTP：请把类型改成 SOCKS5',
+            ('TLS', ''): f'HTTPS 代理 {at} 的证书不受信任，没有登录',
+            ('AUTH', 'HTTP 407'): f'代理 {at} 拒绝了账号或密码（HTTP 407）',
+            ('AUTH', ''): f'代理 {at} 拒绝了账号或密码',
+            ('AUTH_REQUIRED', 'HTTP 407'): f'代理 {at} 要账号密码，还没有填（HTTP 407）',
+            ('NO_LOGIN', ''): f'代理 {at} 不收账号密码，多半是按 IP 白名单放行：去掉账号密码再试',
+            ('PAYMENT', 'HTTP 402'): f'代理 {at} 说要付费（HTTP 402）：流量或套餐可能已经用完',
+            ('INTERNAL', '没有回应'): '代理转发程序出错（INTERNAL 没有回应）',
+        }
+        for (code, detail), text in messages.items():
+            refuse(f'own-down {code} {detail}', cfg_of(**REMOTE), 'PROXY_DOWN', text + tail, relay={'error': code, 'detail': detail}, started=True, net=no_net)
+        # 每种代号在 Relay.cs 里都有，反过来也都有说明（MITM 只在检测时出现）
+        source = (SOURCE / 'packaging/launcher/Relay.cs').read_text('utf-8')
+        known = set(re.findall(r'"([A-Z]{2,}(?:_[A-Z]+)*)"', source))
+        described = set(re.findall(r"^        '([A-Z_]+)' \{ return", (SOURCE / 'fp.ps1').read_text('utf-8-sig'), re.M))
+        internal = {'LIMIT', 'VIA', 'INTERNAL', 'DIAL', 'TALK', 'FP_RELAY_TEST_CERT'}  # 只在 Relay.cs 内部用，或没有专门的说明
+        assert known - internal <= described and described <= known, (known - internal - described, described - known)
+        refuse('own-no-port', cfg_of(**REMOTE), '', '没有给出端口', relay={'ok': '1', 'port': '0'}, started=True, net=no_net)
+        refuse('own-running', cfg_of(**REMOTE), 'RUNNING', '请先关闭环境', net=no_net, procs=[running('N')])
+        # 去连代理时先经过的系统代理：只用手动设置的 HTTP 代理；代理在本机或局域网、没有系统代理、只有 socks= 或 PAC 时不用
+        fronts = [('gate.example.com:8000', dict(system=True), 'http://127.0.0.1:7890'), ('gate.example.com:8000', dict(), ''),
+                  ('gate.example.com:8000', dict(system=True, server='http://10.0.0.5:3128/'), 'http://10.0.0.5:3128'),
+                  ('gate.example.com:8000', dict(system=True, server='http=127.0.0.1:1;https=127.0.0.1:2;socks=127.0.0.1:3'), 'http://127.0.0.1:2'),
+                  ('gate.example.com:8000', dict(system=True, server=' http=127.0.0.1:1 ; ftp=x '), 'http://127.0.0.1:1'),
+                  ('gate.example.com:8000', dict(system=True, server='socks=127.0.0.1:3'), ''), ('gate.example.com:8000', dict(pac=True), ''),
+                  ('gate.example.com:8000', dict(system=True, server='127.0.0.1'), ''), ('gate.example.com:7890', dict(system=True, server='gate.example.com:7890'), ''),
+                  ('127.0.0.1:8000', dict(system=True), ''), ('192.168.1.9:8000', dict(system=True), ''), ('172.20.0.1:80', dict(system=True), ''),
+                  ('172.32.0.1:80', dict(system=True), 'http://127.0.0.1:7890'), ('10.1.1.1:80', dict(system=True), ''), ('nas:80', dict(system=True), ''),
+                  ('[fd00::1]:80', dict(system=True), ''), ('[2001:db8::1]:80', dict(system=True), 'http://127.0.0.1:7890')]
+        for i, (server, network, _) in enumerate(fronts):
+            cases.append(case(f'front {i}', op='eval', name=None, net=net(**network), code=f"@{{ v = Get-FpFrontProxy $case.net (Get-FpRemoteProxy 'http://{server}') }}"))
+        cases.append(case('front null', op='eval', name=None, code="@{ v = Get-FpFrontProxy $null (Get-FpRemoteProxy 'http://gate.example.com:1') }"))
+        # 图形界面先启动好转发程序再打开：配置中途改过就不用它
+        cases.append(case('early', op='eval', config=cfg_of(**REMOTE), relay=RELAY_OK, code=
+                          '$r = Start-FpProfileRelay (Get-FpLaunchPlan -Name N) $null; while ($null -eq $r.Reply) { $r.Reply = Receive-FpRelay $r }; '
+                          "(Start-FingerprintProfile -Name N -Relay $r -WarningAction SilentlyContinue).RemoteProxy"))
+        cases.append(case('early-changed', op='eval', config=cfg_of(**REMOTE), relay=RELAY_OK, code=
+                          '$r = Start-FpProfileRelay (Get-FpLaunchPlan -Name N) $null; $r.Reply = @{ ok = 1; port = 1 }; '
+                          "$f = Join-Path $ProfilesDir 'N\\fingerprint.json'; [IO.File]::WriteAllText($f, [IO.File]::ReadAllText($f).Replace('user-cc-us', 'user-cc-de')); "
+                          "Start-FingerprintProfile -Name N -Relay $r"))
+        cases.append(case('early-removed', op='eval', config=cfg_of(**REMOTE), relay=RELAY_OK, code=
+                          '$r = Start-FpProfileRelay (Get-FpLaunchPlan -Name N) $null; $r.Reply = @{ ok = 1; port = 1 }; '
+                          "$f = Join-Path $ProfilesDir 'N\\fingerprint.json'; [IO.File]::WriteAllText($f, [IO.File]::ReadAllText($f).Replace('remoteProxy\"', 'gone\"')); "
+                          "Start-FingerprintProfile -Name N -Relay $r"))
+        # It waits a minute for the browser and then leaves (the interface was busy with something else)
+        cases.append(case('early-gone', op='eval', config=cfg_of(**REMOTE), relay=RELAY_OK, code=
+                          '$r = Start-FpProfileRelay (Get-FpLaunchPlan -Name N) $null; $r.Reply = @{ ok = 1; port = 1 }; '
+                          '$r | Add-Member -NotePropertyMembers @{ Process = [pscustomobject]@{ HasExited = $true } }; Start-FingerprintProfile -Name N -Relay $r'))
+        results = probe(root, cases)
+
+        for cid, (cfg, urls) in ok.items():
+            r = results[cid]
+            assert r['ok'] and r['launches'] == 1 and r['prefs'], (cid, r)
+            assert r['launch']['Arguments'] == launch_args(root, 'N', cfg, 'chromium-privacy-150', urls), (cid, r['launch'])
+            assert r['config'] == json.dumps(cfg, ensure_ascii=False), (cid, r['config'])
+            text = json.dumps(r['launch'])
+            assert 'user-cc-us' not in text and 'dpapi' not in text and 'gate.example.com' not in text, (cid, text)
+            if cfg['remoteProxy']:
+                assert r['value']['RemoteProxy'] == cfg['remoteProxy'] and r['value']['LocalProxy'] == '', (cid, r['value'])
+                sent, = r['relays']
+                assert sent == dict(Url=cfg['remoteProxy'], User=cfg.get('remoteProxyUser') or '', Secret=cfg.get('remoteProxyPassword') or '',
+                                    Via='http://127.0.0.1:7890' if cid == 'own-front' else '', Data=str(root / 'profiles/N/data'), Urls=None), (cid, sent)
+                assert not any('可能直连' in w or 'IPv6' in w for w in r['warnings']), (cid, r['warnings'])
+            else:
+                assert not r['relays'] and r['value']['RemoteProxy'] == '', (cid, r)
+        assert results['own-url']['launch']['Arguments'][-3:] == ['--proxy-server=socks5://127.0.0.1:54321', '--', 'https://example.invalid/?a=b']
+        shared = [w for w in results['own-shared']['warnings'] if '同一个代理' in w]
+        assert shared == ['与正在运行的「Own A」用同一个代理账号，出口可能相同'], results['own-shared']['warnings']
+        assert not any('同一个代理' in w for w in results['own']['warnings'])
+        assert results['own-warn']['warnings'][-1] == f'代理 {at} 能登录，但没能连到测试网站（HTTP 503）：这个节点可能暂时不可用。环境已打开，网页可能暂时打不开', results['own-warn']['warnings']
+        for cid, (code, needles, started) in bad.items():
+            r = results[cid]
+            assert not r['ok'] and r['code'] == code and all(n in r['message'] for n in needles), (cid, r)
+            assert r['launches'] == 0 and not r['prefs'] and r['state'] is None, (cid, r)
+            assert len(r['relays']) == int(started), (cid, r['relays'])  # 配置不对、正在运行时连转发程序都不启动
+            assert 'S3CRET' not in r['message'] and 'hunter2' not in r['message'] and SECRET not in r['message'], (cid, r['message'])
+        for i, (server, _, want) in enumerate(fronts):
+            assert results[f'front {i}']['value']['v'] == want, (server, fronts[i], results[f'front {i}'])
+        assert results['front null']['value']['v'] == ''
+        r = results['early']
+        assert r['ok'] and r['value'] == REMOTE['remoteProxy'] and r['launches'] == 1 and len(r['relays']) == 1, r
+        for cid in ('early-changed', 'early-removed'):
+            r = results[cid]
+            assert not r['ok'] and r['code'] == 'PROXY_DOWN' and '刚刚改过' in r['message'] and r['launches'] == 0, r
+        r = results['early-gone']
+        assert not r['ok'] and r['code'] == 'PROXY_DOWN' and '已经退出' in r['message'] and r['launches'] == 0 and not r['prefs'] and r['state'] is None, r
+        print(f'PASS: remoteProxy: {len(ok)} launches put only the relay port on the command line, after it has logged in; {len(bad)} refusals (bad values, login '
+              'failures with their reasons, already running) start no browser and never quote the credentials; the system proxy in front, shared logins and '
+              'the relay started early by the interface')
+
+
 def menu_check():
     """交互菜单：菜单头按 Get-FpDirectRisk 显示网络；选好环境、真正启动前重新取网络摘要再判定 requireProxy；
     [E] 只改大小写也会保存，固定的内核不存在时改语言给出提示、不中断；配置损坏时报出环境名，不带原文。"""
@@ -1754,7 +1974,6 @@ def menu_check():
         root = Path(directory).resolve()
         make_engine(root, 'chromium-privacy-150')
         shutil.copy2(SOURCE / 'fp.ps1', root / 'fp.ps1')
-        shutil.copytree(SOURCE / 'extensions', root / 'extensions')
         shutil.copytree(SOURCE / 'data', root / 'data')
         install_wrapper(root)
         profiles = root / 'profiles'
@@ -1891,7 +2110,10 @@ def legacy_oracle_check():
                 for engine in engines:
                     make_engine(root, engine)
                 shutil.copy2(launcher, root / 'fp.ps1')
-                shutil.copytree(SOURCE / 'extensions', root / 'extensions')
+                if side == 'before':  # it still loads the extension that has been retired since
+                    (root / 'extensions/claude-privacy').mkdir(parents=True)
+                    for name in ('manifest.json', 'rules.json'):
+                        (root / 'extensions/claude-privacy' / name).write_text('{}', encoding='utf-8')
                 shutil.copytree(SOURCE / 'data', root / 'data')
                 install_wrapper(root)
                 (root / 'profiles').mkdir()
@@ -1900,7 +2122,7 @@ def legacy_oracle_check():
                 def norm(text):
                     return None if text is None else text.replace(str(root), '<ROOT>')
                 got[side] = {cid: (r['ok'], r['code'], r['launches'],
-                                   r['launch'] and [norm(a) for a in r['launch']['Arguments']],
+                                   r['launch'] and [norm(a) for a in r['launch']['Arguments'] if side == 'now' or not a.startswith('--load-extension=')],
                                    r['launch'] and norm(r['launch']['FilePath']), norm(r['config']), r['prefs'])
                              for cid, r in results.items()}
         for c in cases:
@@ -1909,14 +2131,32 @@ def legacy_oracle_check():
             assert before == now, (label, c['id'], before, now)
             compared += 1
     print(f'PASS: {compared} launches of existing profiles without new fields ({len(cases)} configs x {len(layouts)} engine layouts, '
-          'with -Url and command-line overrides) give byte-identical switches, engine and saved fingerprint.json as the pre-change launcher')
+          'with -Url and command-line overrides) give byte-identical switches (without the retired --load-extension), engine and saved fingerprint.json as the pre-change launcher')
 
+
+CHECKS = {f'launches {part}': functools.partial(launches, part) for part in ('flows', 'config 1', 'config 2', 'command', 'install')}
+CHECKS |= {f.__name__: f for f in (data_files_check, builder_check, new_fields_check, own_proxy_check, menu_check, legacy_oracle_check)}
 
 if __name__ == '__main__':
-    data_files_check()
-    repair = builder_check()
-    new_fields_check(repair)
-    menu_check()
-    legacy_oracle_check()
-    main()
+    names = [a for a in sys.argv[1:] if a != '--fail-fast']
+    if len(names) == 1:  # python tests/test_launcher.py own_proxy_check
+        CHECKS[names[0]]()
+        sys.exit()
+    # 各段互不依赖、各用自己的临时目录：每段一个进程，同时跑。--fail-fast（变异检查用）：一段失败就停下其余的
+    with tempfile.TemporaryDirectory(prefix='fp-launcher-log-') as logs:
+        jobs = {}
+        for i, name in enumerate(names or CHECKS):
+            log = open(Path(logs) / f'{i}.txt', 'w+b')
+            jobs[name] = subprocess.Popen([sys.executable, '-X', 'utf8', __file__, name], stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW), log
+        while any(job.poll() is None for job, _ in jobs.values()):
+            if '--fail-fast' in sys.argv and any(job.poll() for job, _ in jobs.values()):
+                for job, _ in jobs.values():
+                    subprocess.run(['taskkill', '/T', '/F', '/PID', str(job.pid)], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            time.sleep(.2)
+        failed = [name for name, (job, _) in jobs.items() if job.returncode]
+        for job, log in jobs.values():
+            log.seek(0)
+            print(log.read().decode('utf-8', 'replace').rstrip(), flush=True)
+            log.close()
+    assert not failed, f'failed: {failed}'
     print('All launcher/installer checks passed. No real browser or user profile was used.')

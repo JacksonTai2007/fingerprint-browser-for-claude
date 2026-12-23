@@ -13,14 +13,24 @@
 #ifndef AppVersion
   #error 请用 packaging\build.ps1 编译
 #endif
-#define AppName "指纹浏览器"
+; 名称和 AppId 只有安装测试会换（build.ps1 -TestIdentity）：测试装的和正式装的互不影响
+#ifndef AppName
+  #define AppName "指纹浏览器"
+#endif
+#ifndef AppGuid
+  #define AppGuid "6FB5C739-FDD2-451A-B21F-19638008E98B"
+#endif
+#ifndef SetupSuffix
+  #define SetupSuffix ""
+#endif
 #define AppPublisher "JacksonTai2007"
 #define AppUrl "https://github.com/JacksonTai2007/fingerprint-browser-for-claude"
 #define AppExe "FingerprintBrowser.exe"
+#define RelayExe "FingerprintProxy.exe"
 #define EngineId "chromium-privacy-150"
 
 [Setup]
-AppId={{6FB5C739-FDD2-451A-B21F-19638008E98B}
+AppId={{{#AppGuid}}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
@@ -52,7 +62,7 @@ SetupLogging=yes
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
 OutputDir={#OutputDir}
-OutputBaseFilename=FingerprintBrowser-{#AppVersion}-x64-Setup
+OutputBaseFilename=FingerprintBrowser-{#AppVersion}-x64-Setup{#SetupSuffix}
 SetupIconFile=assets\app.ico
 WizardStyle=modern dynamic windows11
 WizardImageFile=assets\wizard-side-202.png,assets\wizard-side-269.png,assets\wizard-side-336.png,assets\wizard-side-430.png
@@ -101,7 +111,9 @@ Source: "{#StageDir}\engine\{#EngineId}\*"; DestDir: "{app}\{#EngineId}"; Exclud
 Source: "{#StageDir}\engine\{#EngineId}\chrome.exe"; DestDir: "{app}\{#EngineId}"; Flags: ignoreversion; Check: NeedEngine
 ; 总是写：清单丢了、坏了时重新安装能修好
 Source: "{#StageDir}\engine\{#EngineId}\fp-engine.json"; DestDir: "{app}\{#EngineId}"; Flags: ignoreversion solidbreak
-Source: "{#StageDir}\app\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 有环境开着自己的代理时，转发程序正在运行，不能覆盖：先让开位置（见 MoveRelayAside）
+Source: "{#StageDir}\app\{#RelayExe}"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: MoveRelayAside
+Source: "{#StageDir}\app\*"; DestDir: "{app}"; Excludes: "\{#RelayExe}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Comment: "管理多个相互独立的浏览器环境"; AppUserModelID: "FingerprintBrowser.Manager"
@@ -110,13 +122,16 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
 
+[InstallDelete]
+; 以前升级时让开位置的旧转发程序（还在用的这次删不掉，下次再删）。这一段在装文件之前执行：原来的版本还要用的东西不能放在这里，见 CurStepChanged
+Type: files; Name: "{app}\FingerprintProxy.old-*.exe"
+
 [UninstallDelete]
 ; 内核运行时会在自己的目录里写 debug.log 等文件：内核目录整个删掉
 Type: filesandordirs; Name: "{app}\{#EngineId}"
+Type: files; Name: "{app}\FingerprintProxy.old-*.exe"
 ; 在本机构建内核时被强行中断留下的临时目录
 Type: filesandordirs; Name: "{app}\{#EngineId}.partial-*"
-; 内核会在扩展目录里写 _metadata
-Type: filesandordirs; Name: "{app}\extensions\claude-privacy"
 ; 从 install.ps1 的安装升级来的：这些目录在安装前就有，卸载不会自动删，空了才删
 Type: dirifempty; Name: "{app}\ui\css"
 Type: dirifempty; Name: "{app}\ui\img"
@@ -124,7 +139,6 @@ Type: dirifempty; Name: "{app}\ui\js"
 Type: dirifempty; Name: "{app}\ui"
 Type: dirifempty; Name: "{app}\check"
 Type: dirifempty; Name: "{app}\data"
-Type: dirifempty; Name: "{app}\extensions"
 
 [Code]
 const
@@ -158,6 +172,7 @@ type
 
 var
   DirNote: TNewStaticText;
+  RelayPath, RelayAside: String;   { 转发程序的位置，和这次安装给旧的改的名字（见 MoveRelayAside） }
   EngineChecked, EngineNeeded: Boolean;
   EngineCheckedDir: String;
 
@@ -358,6 +373,61 @@ begin
   end;
 end;
 
+{ 旧的转发程序让开位置，新的照常装上：正在运行的不能覆盖，但可以改名。总是改名、不直接删：没装成时要放回去（DeinitializeSetup），
+  否则 Inno 回滚时会把新的删掉，用自己的代理的环境就都打不开了 }
+procedure MoveRelayAside;
+begin
+  RelayPath := ExpandConstant('{app}\{#RelayExe}');
+  RelayAside := ExpandConstant('{app}\FingerprintProxy.old-') + GetDateTimeString('yyyymmddhhnnss', #0, #0) + '.exe';
+  if not FileExists(RelayPath) then
+    RelayAside := ''
+  else if not RenameFile(RelayPath, RelayAside) then
+  begin
+    Log('转发程序不能改名：' + RelayPath);
+    RelayAside := '';
+  end;
+end;
+
+{ 新文件都装好了才清理旧的：中途失败时，原来的版本还要用它们 }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Dir: String;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  if RelayAside <> '' then
+    DeleteFile(RelayAside);   { 还有环境在用的删不掉，等它们关闭后由下次安装或卸载删 }
+  RelayAside := '';
+  { 1.0 的内置扩展（拦截 claude.ai 的部分请求）已经去掉；连同内核写在里面的 _metadata 一起删 }
+  Dir := ExpandConstant('{app}\extensions');
+  DelTree(Dir + '\claude-privacy', True, True, True);
+  RemoveDir(Dir);
+end;
+
+{ 没装成：旧的转发程序放回去 }
+procedure DeinitializeSetup;
+begin
+  if (RelayAside <> '') and not FileExists(RelayPath) then
+    RenameFile(RelayAside, RelayPath);
+end;
+
+{ 这个安装目录的转发程序还在不在：它们在各自的浏览器退出约 10 秒后自己退出 }
+function RelayRunning(AppDir: String): Boolean;
+var
+  Found: Variant;
+  I: Integer;
+begin
+  Result := False;
+  try
+    Found := QueryProcesses('Name = ''{#RelayExe}''');
+    for I := 0 to Found.Count - 1 do
+      if StartsWith(AddBackslash(AppDir), TextOf(Found.ItemIndex(I).ExecutablePath)) then
+        Result := True;
+  except
+    Log('查不了转发程序是否在运行：' + GetExceptionMessage);
+  end;
+end;
+
 function ProcessImage(ProcessId: DWORD): String;
 var
   Found: Variant;
@@ -519,7 +589,7 @@ var
   Old, New: Int64;
 begin
   Result := True;
-  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6FB5C739-FDD2-451A-B21F-19638008E98B}_is1', 'DisplayVersion', Installed) and
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppGuid}}_is1', 'DisplayVersion', Installed) and
      StrToVersion(Installed, Old) and StrToVersion('{#AppVersion}', New) and (ComparePackedVersion(Old, New) > 0) then
     Result := SuppressibleMsgBox(Format('已经装了更新的版本 %s。确定要换成旧版本 {#AppVersion} 吗？', [Installed]), mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
 end;
@@ -569,7 +639,7 @@ end;
 { 用户确认卸载之后、删除任何文件之前：等环境关闭，再关掉管理窗口。取消时什么都没有改动 }
 procedure CloseBeforeUninstall(Dir: String);
 var
-  Count: Integer;
+  Count, I: Integer;
 begin
   Count := BrowsersFrom(Dir, Dir);
   while Count > 0 do
@@ -582,6 +652,13 @@ begin
   begin
     SuppressibleMsgBox('管理窗口没有关掉。请手动关闭指纹浏览器后再卸载。', mbError, MB_OK, IDOK);
     Abort;
+  end;
+  { 刚关掉的环境的转发程序还要一会儿才退出：等它们放开文件 }
+  for I := 1 to 40 do
+  begin
+    if not RelayRunning(Dir) then
+      Break;
+    Sleep(500);
   end;
 end;
 
